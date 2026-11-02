@@ -413,6 +413,9 @@ impl Walk<'_> {
                     x = x.saturating_add(*w);
                 }
                 Node::Penalty(_) => {}
+                // An insertion takes no room in the list that holds it: its
+                // material belongs to \box<n>, which the page builder fills.
+                Node::Ins(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let width = prelum_box::HList::natural(&d.replace).width;
@@ -456,7 +459,7 @@ impl Walk<'_> {
                     self.flush();
                     y = y.saturating_add(*w);
                 }
-                Node::Penalty(_) | Node::Glyph(_) | Node::Ligature(_) => {}
+                Node::Penalty(_) | Node::Glyph(_) | Node::Ligature(_) | Node::Ins(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;
