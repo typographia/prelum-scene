@@ -383,7 +383,8 @@ impl Walk<'_> {
                 }
                 Node::HList(b) => {
                     self.flush();
-                    self.hlist(&b.list, x, baseline.saturating_sub(b.shift), b.setting);
+                    // A positive shift moves the box down (tex.web:21035).
+                    self.hlist(&b.list, x, baseline.saturating_add(b.shift), b.setting);
                     x = x.saturating_add(b.dims.width);
                 }
                 Node::VList(b) => {
@@ -391,7 +392,9 @@ impl Walk<'_> {
                     self.vlist(
                         &b.list,
                         x,
-                        baseline.saturating_sub(b.dims.height),
+                        baseline
+                            .saturating_add(b.shift)
+                            .saturating_sub(b.dims.height),
                         b.setting,
                     );
                     x = x.saturating_add(b.dims.width);
