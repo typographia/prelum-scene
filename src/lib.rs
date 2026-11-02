@@ -374,6 +374,13 @@ impl Walk<'_> {
                     self.glyph(font, g.ch, g.dims.width, x, baseline);
                     x = x.saturating_add(g.dims.width);
                 }
+                // A ligature is one glyph: the scene draws the character it
+                // became, not the characters it replaced.
+                Node::Ligature(l) => {
+                    let font = self.font_id(l.font);
+                    self.glyph(font, l.ch, l.dims.width, x, baseline);
+                    x = x.saturating_add(l.dims.width);
+                }
                 Node::HList(b) => {
                     self.flush();
                     self.hlist(&b.list, x, baseline.saturating_sub(b.shift), b.setting);
@@ -446,7 +453,7 @@ impl Walk<'_> {
                     self.flush();
                     y = y.saturating_add(*w);
                 }
-                Node::Penalty(_) | Node::Glyph(_) => {}
+                Node::Penalty(_) | Node::Glyph(_) | Node::Ligature(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;
