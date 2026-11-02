@@ -1,0 +1,15 @@
+[package]
+name = "prelum-scene"
+description = "L3: the scene. A page's box list as a flat, ordered list of drawing ops."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prelum-box = { path = "../prelum-box" }
+prelum-input = { path = "../prelum-input" }
+
+[lints]
+workspace = true

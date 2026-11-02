@@ -1,0 +1,219 @@
+//! The walk from a page box to a scene.
+//!
+//! Every test builds the box list by hand, so the expected geometry is the
+//! arithmetic in the test, not a number copied from a run.
+
+use prelum_box::{Dimensions, Glue, Glyph, HList, Node, Target, VList};
+use prelum_input::SourceSpan;
+use prelum_scene::{Font, Op, Scene};
+
+/// One point, in scaled points.
+const PT: i32 = 65_536;
+
+fn glyph(font: u16, ch: u32, width: i32) -> Node {
+    Node::Glyph(Glyph::new(font, ch, Dimensions::new(width, 0, 0)))
+}
+
+fn glyph_with_height(font: u16, ch: u32, width: i32, height: i32) -> Node {
+    Node::Glyph(Glyph::new(font, ch, Dimensions::new(width, height, 0)))
+}
+
+fn hbox(list: Vec<Node>) -> Node {
+    Node::HList(HList::packed(list, Target::Natural))
+}
+
+fn page(list: Vec<Node>) -> VList {
+    VList::packed(list, Target::Natural, 0)
+}
+
+fn fonts() -> Vec<Font> {
+    vec![
+        Font {
+            name: b"cmr10".to_vec().into_boxed_slice(),
+            size: 10 * PT,
+        },
+        Font {
+            name: b"cmti10".to_vec().into_boxed_slice(),
+            size: 10 * PT,
+        },
+    ]
+}
+
+/// The text ops, in order.
+fn texts(scene: &Scene) -> Vec<&Op> {
+    scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Text { .. }))
+        .collect()
+}
+
+#[test]
+fn rule_success_the_scene_follows_the_list_order() {
+    // A page of three nodes: a line, a rule, a line.  The rule is between the
+    // lines in the list, so it is between them in the scene.
+    let body = page(vec![
+        hbox(vec![glyph(0, u32::from(b'a'), 10)]),
+        Node::rule(20, PT, 0),
+        hbox(vec![glyph(0, u32::from(b'b'), 10)]),
+    ]);
+    let scene = Scene::from_page(&body, &fonts());
+    let kinds: Vec<&str> = scene
+        .ops()
+        .iter()
+        .map(|op| match op {
+            Op::Text { .. } => "text",
+            Op::Rect { .. } => "rect",
+            Op::PageBreak { .. } => "break",
+        })
+        .collect();
+    assert_eq!(kinds, ["text", "rect", "text", "break"]);
+}
+
+#[test]
+fn rule_success_a_shape_keeps_its_kind() {
+    // A 10pt by 1pt rule on the baseline of a line.  Its ink runs from one
+    // point above the baseline to the baseline itself.
+    let body = page(vec![hbox(vec![Node::rule(10 * PT, PT, 0)])]);
+    let scene = Scene::from_page(&body, &fonts());
+    match &scene.ops()[0] {
+        Op::Rect {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
+            assert_eq!(*x, 0);
+            assert_eq!(*y, 0);
+            assert_eq!(*width, 10 * PT);
+            assert_eq!(*height, PT);
+        }
+        other => panic!("expected a rect, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_success_text_carries_resolved_metrics() {
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 100),
+        glyph(0, u32::from(b'b'), 200),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    match texts(&scene)[0] {
+        Op::Text { width, glyphs, .. } => {
+            assert_eq!(*width, 300);
+            assert_eq!(glyphs[0].advance, 100);
+            assert_eq!(glyphs[1].advance, 200);
+        }
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_success_a_glue_moves_the_cursor() {
+    // Glyph, glue, glyph: two runs, the second one 150sp to the right, and no
+    // op for the glue.
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 50),
+        Node::glue(Glue::new(100, 0, 0)),
+        glyph(0, u32::from(b'b'), 50),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert_eq!(texts(&scene).len(), 2);
+    match texts(&scene)[1] {
+        Op::Text { x, .. } => assert_eq!(*x, 150),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_success_a_kern_moves_the_cursor() {
+    // A kern is a gap, so it ends the run and moves the cursor by its width.
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'A'), 50),
+        Node::Kern(30),
+        glyph(0, u32::from(b'V'), 50),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert_eq!(texts(&scene).len(), 2);
+    match texts(&scene)[1] {
+        Op::Text { x, .. } => assert_eq!(*x, 80),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_success_a_run_is_consecutive_glyphs_of_one_font() {
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 10),
+        glyph(0, u32::from(b'b'), 10),
+        glyph(0, u32::from(b'c'), 10),
+        glyph(1, u32::from(b'd'), 10),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert_eq!(texts(&scene).len(), 2);
+    match texts(&scene)[0] {
+        Op::Text { glyphs, .. } => assert_eq!(glyphs.len(), 3),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_success_the_page_starts_at_its_top_left() {
+    // A line 70sp tall: its baseline is 70sp below the top of the page, and
+    // the page is as tall as the line.
+    let body = page(vec![hbox(vec![glyph_with_height(
+        0,
+        u32::from(b'a'),
+        10,
+        70,
+    )])]);
+    let scene = Scene::from_page(&body, &fonts());
+    match texts(&scene)[0] {
+        Op::Text { y, .. } => assert_eq!(*y, 70),
+        other => panic!("expected text, got {other:?}"),
+    }
+    match &scene.ops()[1] {
+        Op::PageBreak { height, .. } => assert_eq!(*height, 70),
+        other => panic!("expected a break, got {other:?}"),
+    }
+}
+
+#[test]
+fn rule_success_a_font_is_entered_on_first_use() {
+    // The italic font is used first, so it is entry zero, and the roman font
+    // that appears twice is entered once.
+    let body = page(vec![hbox(vec![
+        glyph(1, u32::from(b'a'), 10),
+        glyph(0, u32::from(b'b'), 10),
+        glyph(1, u32::from(b'c'), 10),
+        glyph(0, u32::from(b'd'), 10),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert_eq!(scene.fonts().len(), 2);
+    assert_eq!(&*scene.fonts()[0].name, b"cmti10");
+    assert_eq!(&*scene.fonts()[1].name, b"cmr10");
+    assert_eq!(texts(&scene).len(), 4);
+}
+
+#[test]
+fn rule_success_every_op_carries_its_span() {
+    let body = page(vec![hbox(vec![glyph(0, u32::from(b'a'), 10)])]);
+    let scene = Scene::from_page(&body, &fonts());
+    for op in scene.ops() {
+        assert_eq!(op.span(), SourceSpan::SYNTHETIC);
+    }
+    // And an op pushed by hand keeps the span it was given, so the provenance
+    // slice changes no consumer.
+    let span = SourceSpan::new(prelum_input::SourceId(3), 10, 20);
+    let mut hand = Scene::default();
+    hand.push(Op::Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+        span,
+    });
+    assert_eq!(hand.ops()[0].span(), span);
+}

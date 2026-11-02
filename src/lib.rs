@@ -1,0 +1,459 @@
+//! The scene: a page's box list as a flat, ordered list of drawing ops.
+//!
+//! The box list is what TeX laid out; the scene is what a renderer draws.
+//! `docs/07-spec.md` 6.3 fixes the rules: the list is flat and ordered, order
+//! is meaning, a shape keeps its kind, text carries resolved metrics, and
+//! every op carries the source span it came from.
+//!
+//! The walk here is the only place that knows the geometry of a box list.  It
+//! turns a vertical box into absolute coordinates with the origin at the page's
+//! top left corner and y growing downwards, which is the SVG convention, so
+//! the writer never has to flip anything.
+//!
+//! No floats: a coordinate is a scaled point count, and the only conversion is
+//! `prelum_box::print_scaled` in the writer.
+
+use prelum_box::{GlueSetting, Node, Scaled, VList};
+pub use prelum_input::SourceSpan;
+
+/// The identity of a font inside one scene: an index into [`Scene::fonts`].
+///
+/// Font identifiers are dense and assigned on first use, so a scene with one
+/// font has exactly one entry even when the page used it for every glyph.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct FontId(pub u16);
+
+/// A font the scene refers to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Font {
+    /// The metric file's name, which is what the writer puts in `font-family`.
+    pub name: Box<[u8]>,
+    /// The size the font was loaded at, in scaled points.
+    pub size: Scaled,
+}
+
+impl Default for Font {
+    /// The font a glyph refers to when the caller supplied none: the null
+    /// font, which draws nothing.
+    fn default() -> Self {
+        Font {
+            name: b"nullfont".to_vec().into_boxed_slice(),
+            size: 0,
+        }
+    }
+}
+
+/// One glyph of a text run: the character code and the advance it took.
+///
+/// The advance is resolved: it is the width the layout gave the glyph, after
+/// any ligature or kern.  Nothing downstream measures a font.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlacedGlyph {
+    /// The character code in the font, which is a TFM code, not Unicode.
+    pub code: u32,
+    /// The horizontal advance, in scaled points.
+    pub advance: Scaled,
+}
+
+/// One drawing or non-drawing op.
+///
+/// Coordinates are scaled points with the origin at the page's top left
+/// corner, x to the right and y downwards.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Op {
+    /// A filled rectangle: a TeX rule.
+    Rect {
+        /// The left edge.
+        x: Scaled,
+        /// The top edge.
+        y: Scaled,
+        /// The width.
+        width: Scaled,
+        /// The height, downwards.
+        height: Scaled,
+        /// Where it came from.
+        span: SourceSpan,
+    },
+    /// A run of glyphs of one font on one baseline.
+    Text {
+        /// The left edge of the first glyph.
+        x: Scaled,
+        /// The baseline.
+        y: Scaled,
+        /// The font.
+        font: FontId,
+        /// The sum of the advances.
+        width: Scaled,
+        /// The glyphs, in order.
+        glyphs: Vec<PlacedGlyph>,
+        /// Where the run came from.
+        span: SourceSpan,
+    },
+    /// The end of a page, and the page's size.
+    ///
+    /// The builder always writes one after the last op, so a scene is a
+    /// sequence of terminated pages.  A scene with ops after the last break
+    /// has an unterminated page, which the writer rejects.
+    PageBreak {
+        /// The page width.
+        width: Scaled,
+        /// The page height, which is the page box's height plus its depth.
+        height: Scaled,
+        /// Where the break came from.
+        span: SourceSpan,
+    },
+}
+
+impl Op {
+    /// The source span this op came from.
+    #[must_use]
+    pub fn span(&self) -> SourceSpan {
+        match self {
+            Op::Rect { span, .. } | Op::Text { span, .. } | Op::PageBreak { span, .. } => *span,
+        }
+    }
+}
+
+/// The size of one page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PageSize {
+    /// The page width.
+    pub width: Scaled,
+    /// The page height.
+    pub height: Scaled,
+}
+
+/// One page of a scene: the ops up to its break, and the size the break gave.
+#[derive(Clone, Copy, Debug)]
+pub struct Page<'a> {
+    /// The page size, or `None` when the scene ran out of ops without a
+    /// break.
+    pub size: Option<PageSize>,
+    /// The ops of the page, without the break.
+    pub ops: &'a [Op],
+}
+
+/// A page as a flat, ordered list of ops.
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    fonts: Vec<Font>,
+    /// Source font identifier to scene identifier, so the second page that
+    /// uses cmr10 reuses the entry the first page made.
+    ids: Vec<Option<FontId>>,
+    ops: Vec<Op>,
+}
+
+impl Scene {
+    /// Walk a page box and build its scene.
+    ///
+    /// `fonts` is indexed by the font identifier a glyph carries; an
+    /// identifier past the end of the slice falls back to the null font,
+    /// which draws nothing, rather than failing the walk.
+    #[must_use]
+    pub fn from_page(page: &VList, fonts: &[Font]) -> Scene {
+        let mut scene = Scene::default();
+        scene.push_page(page, fonts);
+        scene
+    }
+
+    /// Walk one more page onto the end of the scene.
+    ///
+    /// The font table is shared, so a document's pages agree on their font
+    /// identifiers.
+    pub fn push_page(&mut self, page: &VList, fonts: &[Font]) {
+        {
+            let mut walk = Walk {
+                scene: self,
+                sources: fonts,
+                run: None,
+            };
+            walk.vlist(&page.list, 0, 0, page.setting);
+            walk.flush();
+        }
+        let height = page.dims.height.saturating_add(page.dims.depth);
+        self.ops.push(Op::PageBreak {
+            width: page.dims.width,
+            height,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    /// The ops, in order.
+    #[must_use]
+    pub fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    /// The fonts the scene refers to, in the order they were first used.
+    #[must_use]
+    pub fn fonts(&self) -> &[Font] {
+        &self.fonts
+    }
+
+    /// One font, if the identifier is in range.
+    #[must_use]
+    pub fn font(&self, id: FontId) -> Option<&Font> {
+        self.fonts.get(id.0 as usize)
+    }
+
+    /// Append an op.  A caller that builds a scene by hand must end it with a
+    /// [`Op::PageBreak`].
+    pub fn push(&mut self, op: Op) {
+        self.ops.push(op);
+    }
+
+    /// Enter a font and return the identifier the ops use.
+    ///
+    /// [`Scene::push_page`] does this on first use; a caller that builds a
+    /// scene by hand needs it to name a font at all.
+    pub fn add_font(&mut self, font: Font) -> FontId {
+        let id = FontId(u16::try_from(self.fonts.len()).unwrap_or(u16::MAX));
+        self.fonts.push(font);
+        id
+    }
+
+    /// The pages, split at their breaks.
+    #[must_use]
+    pub fn pages(&self) -> Pages<'_> {
+        Pages {
+            ops: &self.ops,
+            done: false,
+        }
+    }
+}
+
+/// The pages of a scene, in order.
+#[derive(Clone, Debug)]
+pub struct Pages<'a> {
+    ops: &'a [Op],
+    done: bool,
+}
+
+impl<'a> Iterator for Pages<'a> {
+    type Item = Page<'a>;
+
+    fn next(&mut self) -> Option<Page<'a>> {
+        if self.done || self.ops.is_empty() {
+            return None;
+        }
+        let mut split = None;
+        for (at, op) in self.ops.iter().enumerate() {
+            if let Op::PageBreak { width, height, .. } = op {
+                split = Some((
+                    at,
+                    PageSize {
+                        width: *width,
+                        height: *height,
+                    },
+                ));
+                break;
+            }
+        }
+        match split {
+            Some((at, size)) => {
+                let page = Page {
+                    size: Some(size),
+                    ops: &self.ops[..at],
+                };
+                self.ops = &self.ops[at + 1..];
+                Some(page)
+            }
+            None => {
+                self.done = true;
+                Some(Page {
+                    size: None,
+                    ops: self.ops,
+                })
+            }
+        }
+    }
+}
+
+/// A text run being collected.  Glyphs of one font on one baseline are one op,
+/// which is what makes a word one element in the output.
+struct Run {
+    x: Scaled,
+    y: Scaled,
+    font: FontId,
+    width: i64,
+    glyphs: Vec<PlacedGlyph>,
+}
+
+/// The walk: the scene being built, the source font table, and the run.
+struct Walk<'a> {
+    scene: &'a mut Scene,
+    sources: &'a [Font],
+    run: Option<Run>,
+}
+
+impl Walk<'_> {
+    /// The scene identifier of a font, assigned on first use.
+    fn font_id(&mut self, id: u16) -> FontId {
+        let at = id as usize;
+        if let Some(Some(found)) = self.scene.ids.get(at) {
+            return *found;
+        }
+        if self.scene.ids.len() <= at {
+            self.scene.ids.resize(at + 1, None);
+        }
+        let font = self.sources.get(at).cloned().unwrap_or_default();
+        let found = self.scene.add_font(font);
+        self.scene.ids[at] = Some(found);
+        found
+    }
+
+    /// A glyph at the cursor, extending the run when it continues.
+    fn glyph(&mut self, font: FontId, code: u32, advance: Scaled, x: Scaled, y: Scaled) {
+        let continues = matches!(&self.run, Some(run) if run.font == font && run.y == y);
+        if continues {
+            if let Some(run) = &mut self.run {
+                run.glyphs.push(PlacedGlyph { code, advance });
+                run.width += i64::from(advance);
+            }
+        } else {
+            self.flush();
+            self.run = Some(Run {
+                x,
+                y,
+                font,
+                width: i64::from(advance),
+                glyphs: vec![PlacedGlyph { code, advance }],
+            });
+        }
+    }
+
+    /// Close the pending run, if any.
+    fn flush(&mut self) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        if run.glyphs.is_empty() {
+            return;
+        }
+        self.scene.ops.push(Op::Text {
+            x: run.x,
+            y: run.y,
+            font: run.font,
+            width: prelum_box::clamp(run.width),
+            glyphs: run.glyphs,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    /// A rule in a horizontal list: its ink straddles the baseline.
+    fn rule_h(&mut self, rule: &prelum_box::Rule, x: Scaled, baseline: Scaled) {
+        let dims = rule.dims;
+        self.scene.ops.push(Op::Rect {
+            x,
+            y: baseline.saturating_sub(dims.height),
+            width: dims.width,
+            height: dims.height.saturating_add(dims.depth),
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    /// A rule in a vertical list: it hangs from the cursor.
+    fn rule_v(&mut self, rule: &prelum_box::Rule, x: Scaled, top: Scaled) {
+        let dims = rule.dims;
+        self.scene.ops.push(Op::Rect {
+            x,
+            y: top,
+            width: dims.width,
+            height: dims.height.saturating_add(dims.depth),
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    /// A horizontal list: the cursor moves right, the baseline stays put.
+    fn hlist(&mut self, list: &[Node], x: Scaled, baseline: Scaled, setting: GlueSetting) {
+        let mut x = x;
+        for node in list {
+            match node {
+                Node::Glyph(g) => {
+                    let font = self.font_id(g.font);
+                    self.glyph(font, g.ch, g.dims.width, x, baseline);
+                    x = x.saturating_add(g.dims.width);
+                }
+                Node::HList(b) => {
+                    self.flush();
+                    self.hlist(&b.list, x, baseline.saturating_sub(b.shift), b.setting);
+                    x = x.saturating_add(b.dims.width);
+                }
+                Node::VList(b) => {
+                    self.flush();
+                    self.vlist(
+                        &b.list,
+                        x,
+                        baseline.saturating_sub(b.dims.height),
+                        b.setting,
+                    );
+                    x = x.saturating_add(b.dims.width);
+                }
+                Node::Rule(r) => {
+                    self.flush();
+                    self.rule_h(r, x, baseline);
+                    x = x.saturating_add(r.dims.width);
+                }
+                Node::Glue(g) => {
+                    self.flush();
+                    x = x.saturating_add(setting.width(*g));
+                }
+                Node::Kern(w) => {
+                    self.flush();
+                    x = x.saturating_add(*w);
+                }
+                Node::Penalty(_) => {}
+                Node::Discretionary(d) => {
+                    self.flush();
+                    let width = prelum_box::HList::natural(&d.replace).width;
+                    self.hlist(&d.replace, x, baseline, setting);
+                    x = x.saturating_add(width);
+                }
+            }
+        }
+    }
+
+    /// A vertical list: the cursor moves down from the top.
+    fn vlist(&mut self, list: &[Node], x: Scaled, top: Scaled, setting: GlueSetting) {
+        let mut y = top;
+        for node in list {
+            match node {
+                Node::HList(b) => {
+                    self.flush();
+                    self.hlist(
+                        &b.list,
+                        x.saturating_add(b.shift),
+                        y.saturating_add(b.dims.height),
+                        b.setting,
+                    );
+                    y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
+                }
+                Node::VList(b) => {
+                    self.flush();
+                    self.vlist(&b.list, x.saturating_add(b.shift), y, b.setting);
+                    y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
+                }
+                Node::Rule(r) => {
+                    self.flush();
+                    self.rule_v(r, x, y);
+                    y = y.saturating_add(r.dims.height).saturating_add(r.dims.depth);
+                }
+                Node::Glue(g) => {
+                    self.flush();
+                    y = y.saturating_add(setting.width(*g));
+                }
+                Node::Kern(w) => {
+                    self.flush();
+                    y = y.saturating_add(*w);
+                }
+                Node::Penalty(_) | Node::Glyph(_) => {}
+                Node::Discretionary(d) => {
+                    self.flush();
+                    let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;
+                    self.vlist(&d.replace, x, y, setting);
+                    y = y.saturating_add(height);
+                }
+            }
+        }
+    }
+}
