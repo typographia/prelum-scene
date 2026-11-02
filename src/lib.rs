@@ -13,7 +13,7 @@
 //! No floats: a coordinate is a scaled point count, and the only conversion is
 //! `prelum_box::print_scaled` in the writer.
 
-use prelum_box::{GlueSetting, Node, Scaled, VList};
+use prelum_box::{GlueSetting, LeaderKind, Leaders, Node, Scaled, VList};
 pub use prelum_input::SourceSpan;
 
 /// The identity of a font inside one scene: an index into [`Scene::fonts`].
@@ -340,6 +340,74 @@ impl Walk<'_> {
         });
     }
 
+    /// Draw the copies a leader stands for (tex.web:22070), the same way the
+    /// DVI writer does: the glue's final width is the room they fill, and the
+    /// kind says where the leftover goes.
+    fn leader_copies(&mut self, l: &Leaders, x: Scaled, y: Scaled, room: Scaled, horizontal: bool) {
+        let step = if horizontal {
+            l.leader.dims().width
+        } else {
+            let d = l.leader.dims();
+            d.height.saturating_add(d.depth)
+        };
+        // A pattern with no size would repeat forever.
+        if step <= 0 || room <= 0 {
+            return;
+        }
+        let count = (room / step).max(0);
+        if count == 0 {
+            return;
+        }
+        let leftover = room.saturating_sub(count.saturating_mul(step));
+        let (first, spacing) = match l.kind {
+            LeaderKind::Normal => (0, step),
+            LeaderKind::Centered => (leftover / 2, step),
+            LeaderKind::Expanded => {
+                if count == 1 {
+                    (0, step)
+                } else {
+                    (0, step.saturating_add(leftover / (count - 1)))
+                }
+            }
+        };
+        for i in 0..count {
+            let at = first.saturating_add(spacing.saturating_mul(i));
+            self.leader_copy(&l.leader, x, y, at, horizontal);
+        }
+    }
+
+    /// One copy of the pattern, placed |at| from the start of the glue.
+    fn leader_copy(&mut self, leader: &Node, x: Scaled, y: Scaled, at: Scaled, horizontal: bool) {
+        match leader {
+            Node::HList(b) => {
+                let left = if horizontal { x.saturating_add(at) } else { x };
+                let baseline = if horizontal {
+                    y.saturating_add(b.shift)
+                } else {
+                    y.saturating_add(b.dims.height)
+                };
+                self.hlist(&b.list, left, baseline, b.setting);
+            }
+            Node::VList(b) => {
+                let left = if horizontal { x.saturating_add(at) } else { x };
+                let top = if horizontal {
+                    y.saturating_sub(b.dims.height)
+                } else {
+                    y.saturating_add(at)
+                };
+                self.vlist(&b.list, left, top, b.setting);
+            }
+            Node::Rule(r) => {
+                if horizontal {
+                    self.rule_h(r, x.saturating_add(at), y);
+                } else {
+                    self.rule_v(r, x, y.saturating_add(at));
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// A rule in a horizontal list: its ink straddles the baseline.
     fn rule_h(&mut self, rule: &prelum_box::Rule, x: Scaled, baseline: Scaled) {
         let dims = rule.dims;
@@ -408,6 +476,12 @@ impl Walk<'_> {
                     self.flush();
                     x = x.saturating_add(setting.width(*g));
                 }
+                Node::Leaders(l) => {
+                    self.flush();
+                    let room = setting.width(l.glue);
+                    self.leader_copies(l, x, baseline, room, true);
+                    x = x.saturating_add(room);
+                }
                 Node::Kern(w) => {
                     self.flush();
                     x = x.saturating_add(*w);
@@ -454,6 +528,12 @@ impl Walk<'_> {
                 Node::Glue(g) => {
                     self.flush();
                     y = y.saturating_add(setting.width(*g));
+                }
+                Node::Leaders(l) => {
+                    self.flush();
+                    let room = setting.width(l.glue);
+                    self.leader_copies(l, x, y, room, false);
+                    y = y.saturating_add(room);
                 }
                 Node::Kern(w) => {
                     self.flush();
