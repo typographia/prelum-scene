@@ -489,7 +489,7 @@ impl Walk<'_> {
                 Node::Penalty(_) => {}
                 // An insertion takes no room in the list that holds it: its
                 // material belongs to \box<n>, which the page builder fills.
-                Node::Ins(_) | Node::Mark(_) => {}
+                Node::Ins(_) | Node::Mark(_) | Node::Special(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let width = prelum_box::HList::natural(&d.replace).width;
@@ -543,6 +543,7 @@ impl Walk<'_> {
                 | Node::Glyph(_)
                 | Node::Ligature(_)
                 | Node::Ins(_)
+                | Node::Special(_)
                 | Node::Mark(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
