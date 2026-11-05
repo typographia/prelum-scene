@@ -435,6 +435,8 @@ impl Walk<'_> {
     /// A horizontal list: the cursor moves right, the baseline stays put.
     fn hlist(&mut self, list: &[Node], x: Scaled, baseline: Scaled, setting: GlueSetting) {
         let mut x = x;
+        // The glue of a list is rounded as a running total (tex.web:12439).
+        let mut running = prelum_box::Running::default();
         for node in list {
             match node {
                 Node::Glyph(g) => {
@@ -474,11 +476,11 @@ impl Walk<'_> {
                 }
                 Node::Glue(g) => {
                     self.flush();
-                    x = x.saturating_add(setting.width(*g));
+                    x = x.saturating_add(setting.advance(*g, &mut running));
                 }
                 Node::Leaders(l) => {
                     self.flush();
-                    let room = setting.width(l.glue);
+                    let room = setting.advance(l.glue, &mut running);
                     self.leader_copies(l, x, baseline, room, true);
                     x = x.saturating_add(room);
                 }
@@ -507,6 +509,7 @@ impl Walk<'_> {
     /// A vertical list: the cursor moves down from the top.
     fn vlist(&mut self, list: &[Node], x: Scaled, top: Scaled, setting: GlueSetting) {
         let mut y = top;
+        let mut running = prelum_box::Running::default();
         for node in list {
             match node {
                 Node::HList(b) => {
@@ -531,11 +534,11 @@ impl Walk<'_> {
                 }
                 Node::Glue(g) => {
                     self.flush();
-                    y = y.saturating_add(setting.width(*g));
+                    y = y.saturating_add(setting.advance(*g, &mut running));
                 }
                 Node::Leaders(l) => {
                     self.flush();
-                    let room = setting.width(l.glue);
+                    let room = setting.advance(l.glue, &mut running);
                     self.leader_copies(l, x, y, room, false);
                     y = y.saturating_add(room);
                 }
