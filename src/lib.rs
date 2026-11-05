@@ -495,7 +495,8 @@ impl Walk<'_> {
                 | Node::Mark(_)
                 | Node::Special(_)
                 | Node::Write(_)
-                | Node::Adjust(_) => {}
+                | Node::Adjust(_)
+                | Node::SavePos => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let width = prelum_box::HList::natural(&d.replace).width;
@@ -553,7 +554,8 @@ impl Walk<'_> {
                 | Node::Special(_)
                 | Node::Write(_)
                 | Node::Mark(_)
-                | Node::Adjust(_) => {}
+                | Node::Adjust(_)
+                | Node::SavePos => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;
