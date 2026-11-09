@@ -55,6 +55,64 @@ pub struct PlacedGlyph {
     pub advance: Scaled,
 }
 
+/// A point on the page, in scaled points from its top left corner, y down.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Point {
+    /// Distance from the left edge.
+    pub x: Scaled,
+    /// Distance from the top edge, downwards.
+    pub y: Scaled,
+}
+
+/// One step of a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Segment {
+    /// A straight line to a point.
+    Line(Point),
+    /// A cubic Bézier curve: two control points and the end point.
+    Cubic {
+        /// The first control point.
+        control1: Point,
+        /// The second control point.
+        control2: Point,
+        /// The end point.
+        to: Point,
+    },
+    /// A straight line back to where the path started.
+    Close,
+}
+
+/// How a path is painted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Paint {
+    /// Fill it, with the non-zero winding rule.
+    Fill,
+    /// Fill it, with the even-odd rule.
+    Eofill,
+    /// Stroke its outline.
+    Stroke,
+}
+
+/// A colour, in the forms the `ps:` operators give it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Colour {
+    /// `setgray`: one level, 0 is black.
+    Gray(u8),
+    /// `setrgbcolor`.
+    Rgb(u8, u8, u8),
+}
+
+impl Colour {
+    /// The colour as `#rrggbb`.
+    #[must_use]
+    pub fn hex(self) -> String {
+        match self {
+            Colour::Gray(g) => format!("#{g:02x}{g:02x}{g:02x}"),
+            Colour::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        }
+    }
+}
+
 /// One drawing or non-drawing op.
 ///
 /// Coordinates are scaled points with the origin at the page's top left
@@ -71,6 +129,23 @@ pub enum Op {
         width: Scaled,
         /// The height, downwards.
         height: Scaled,
+        /// Where it came from.
+        span: SourceSpan,
+    },
+    /// A path: one `\draw` or `\fill` of a figure.
+    Path {
+        /// Where the path starts.
+        start: Point,
+        /// The steps that follow.
+        segments: Vec<Segment>,
+        /// Whether it is filled or stroked.
+        paint: Paint,
+        /// Its colour.
+        colour: Colour,
+        /// The line width, in scaled points.  Zero for a fill.
+        width: Scaled,
+        /// The dash pattern, empty when the line is solid.
+        dash: Vec<Scaled>,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -109,7 +184,10 @@ impl Op {
     #[must_use]
     pub fn span(&self) -> SourceSpan {
         match self {
-            Op::Rect { span, .. } | Op::Text { span, .. } | Op::PageBreak { span, .. } => *span,
+            Op::Rect { span, .. }
+            | Op::Path { span, .. }
+            | Op::Text { span, .. }
+            | Op::PageBreak { span, .. } => *span,
         }
     }
 }

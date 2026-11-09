@@ -64,6 +64,7 @@ fn rule_success_the_scene_follows_the_list_order() {
         .map(|op| match op {
             Op::Text { .. } => "text",
             Op::Rect { .. } => "rect",
+            Op::Path { .. } => "path",
             Op::PageBreak { .. } => "break",
         })
         .collect();
