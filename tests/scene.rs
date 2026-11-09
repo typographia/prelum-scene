@@ -273,3 +273,52 @@ fn rule_failure_a_ps_special_draws_a_path_1() {
         scene.ops()
     );
 }
+
+// ----------------------------------------------------------------
+// ThePageSitsOnItsPaper
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_the_page_sits_on_its_paper() {
+    // A document declares its sheet with `\special{papersize=}`; the box is
+    // placed one inch in from the paper's corner, and the break that ends the
+    // page carries the sheet, not the box.
+    let body = page(vec![
+        Node::special(b"papersize=614.295pt,794.96999pt".to_vec()),
+        hbox(vec![glyph(0, u32::from(b'a'), 10)]),
+    ]);
+    let paper = prelum_scene::Paper {
+        width: 0,
+        height: 0,
+        x: 7 * PT,
+        y: 3 * PT,
+    };
+    let scene = Scene::from_page_on(&body, &fonts(), paper);
+    let Op::Text { x, y, .. } = texts(&scene)[0] else {
+        unreachable!("filtered");
+    };
+    assert_eq!((*x, *y), (7 * PT, 3 * PT));
+    match scene.ops().last() {
+        Some(Op::PageBreak { width, height, .. }) => {
+            assert_eq!(*width / PT, 614, "the declared width");
+            assert_eq!(*height / PT, 794, "the declared height");
+        }
+        other => panic!("the page does not end with a break: {other:?}"),
+    }
+}
+
+#[test]
+fn rule_failure_the_page_sits_on_its_paper_1() {
+    // Without a `papersize` the sheet is the box, at the origin.
+    let body = page(vec![hbox(vec![glyph(0, u32::from(b'a'), 10)])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let Op::Text { x, y, .. } = texts(&scene)[0] else {
+        unreachable!("filtered");
+    };
+    assert_eq!((*x, *y), (0, 0));
+    let Op::PageBreak { width, height, .. } = scene.ops().last().unwrap() else {
+        panic!("the page does not end with a break");
+    };
+    assert_eq!(*width, body.dims.width);
+    assert_eq!(*height, body.dims.height + body.dims.depth);
+}

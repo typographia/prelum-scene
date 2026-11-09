@@ -192,6 +192,41 @@ impl Op {
     }
 }
 
+/// The paper the page box sits on.
+///
+/// A box list carries the page's contents, not the paper: `\vsize` and
+/// `\hsize` say how big the box is, and `\hoffset`, `\voffset` and the
+/// inch TeX puts everything at say where it lands.  A renderer that draws a
+/// sheet needs all four numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Paper {
+    /// The paper's width.
+    pub width: Scaled,
+    /// The paper's height.
+    pub height: Scaled,
+    /// The left edge of the page box, from the paper's left edge.
+    pub x: Scaled,
+    /// The top edge of the page box, from the paper's top edge.
+    pub y: Scaled,
+}
+
+impl Paper {
+    /// The smallest paper that holds the page: the box itself, at the origin.
+    ///
+    /// This is what a caller gets when it does not know the paper -- the
+    /// scene's own tests, and any renderer that frames the contents rather
+    /// than the sheet.
+    #[must_use]
+    pub fn tight(page: &VList) -> Paper {
+        Paper {
+            width: page.dims.width,
+            height: page.dims.height.saturating_add(page.dims.depth),
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
 /// The size of one page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PageSize {
@@ -234,11 +269,55 @@ impl Scene {
         scene
     }
 
+    /// Walk a page box onto a sheet of the given paper.
+    #[must_use]
+    pub fn from_page_on(page: &VList, fonts: &[Font], paper: Paper) -> Scene {
+        let mut scene = Scene::default();
+        scene.push_page_on(page, fonts, paper);
+        scene
+    }
+
     /// Walk one more page onto the end of the scene.
     ///
     /// The font table is shared, so a document's pages agree on their font
     /// identifiers.
     pub fn push_page(&mut self, page: &VList, fonts: &[Font]) {
+        self.push_page_on(page, fonts, Paper::tight(page));
+    }
+
+    /// Walk one more page onto a sheet of the given paper.
+    ///
+    /// The page box starts at `paper.x`, `paper.y`, and the break that ends
+    /// the page carries the paper, so a writer draws a sheet rather than a
+    /// cropped box.
+    pub fn push_page_on(&mut self, page: &VList, fonts: &[Font], paper: Paper) {
+        // A document says how big its paper is with `\special{papersize=}`,
+        // which is what dvips reads too (the `.pro` files write it).  The
+        // box knows only `\vsize`.
+        let paper = match papersize(page) {
+            Some((width, height)) => Paper {
+                width,
+                height,
+                ..paper
+            },
+            None => paper,
+        };
+        // A caller that knows only where the box sits leaves the size zero,
+        // and the box says how big the contents are.
+        let height = page.dims.height.saturating_add(page.dims.depth);
+        let paper = Paper {
+            width: if paper.width > 0 {
+                paper.width
+            } else {
+                page.dims.width
+            },
+            height: if paper.height > 0 {
+                paper.height
+            } else {
+                height
+            },
+            ..paper
+        };
         {
             let mut walk = Walk {
                 scene: self,
@@ -246,13 +325,12 @@ impl Scene {
                 run: None,
                 gs: micro_gs::Interpreter::new(),
             };
-            walk.vlist(&page.list, 0, 0, page.setting);
+            walk.vlist(&page.list, paper.x, paper.y, page.setting);
             walk.flush();
         }
-        let height = page.dims.height.saturating_add(page.dims.depth);
         self.ops.push(Op::PageBreak {
-            width: page.dims.width,
-            height,
+            width: paper.width,
+            height: paper.height,
             span: SourceSpan::SYNTHETIC,
         });
     }
@@ -359,6 +437,104 @@ struct Run {
 }
 
 /// The walk: the scene being built, the source font table, and the run.
+/// The paper a page box declares, from `\special{papersize=<w>pt,<h>pt}`.
+fn papersize(page: &VList) -> Option<(Scaled, Scaled)> {
+    // The special sits at the top of the page, but a page built by an output
+    // routine can hold it one box down, so the walk looks through boxes too.
+    fn find(nodes: &[Node]) -> Option<(Scaled, Scaled)> {
+        for node in nodes {
+            match node {
+                Node::Special(special) => {
+                    let Ok(text) = std::str::from_utf8(&special.text) else {
+                        continue;
+                    };
+                    let Some(rest) = text.strip_prefix("papersize=") else {
+                        continue;
+                    };
+                    let Some((width, height)) = rest.split_once(',') else {
+                        continue;
+                    };
+                    if let (Some(width), Some(height)) = (parse_pt(width), parse_pt(height)) {
+                        return Some((width, height));
+                    }
+                }
+                Node::HList(b) => {
+                    if let Some(found) = find(&b.list) {
+                        return Some(found);
+                    }
+                }
+                Node::VList(b) => {
+                    if let Some(found) = find(&b.list) {
+                        return Some(found);
+                    }
+                }
+                Node::Ins(i) => {
+                    if let Some(found) = find(&i.list) {
+                        return Some(found);
+                    }
+                }
+                Node::Adjust(list) => {
+                    if let Some(found) = find(list) {
+                        return Some(found);
+                    }
+                }
+                Node::Discretionary(d) => {
+                    for list in [&d.pre, &d.post, &d.replace] {
+                        if let Some(found) = find(list) {
+                            return Some(found);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    for node in &page.list {
+        let Node::Special(special) = node else {
+            if let Some(found) = match node {
+                Node::HList(b) => find(&b.list),
+                Node::VList(b) => find(&b.list),
+                _ => None,
+            } {
+                return Some(found);
+            }
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&special.text) else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("papersize=") else {
+            continue;
+        };
+        let Some((width, height)) = rest.split_once(',') else {
+            continue;
+        };
+        if let (Some(width), Some(height)) = (parse_pt(width), parse_pt(height)) {
+            return Some((width, height));
+        }
+    }
+    None
+}
+
+/// A `12.34pt` number as scaled points, the way `\special` writes one.
+fn parse_pt(text: &str) -> Option<Scaled> {
+    let number = text.trim().strip_suffix("pt")?;
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let whole: i64 = whole.parse().ok()?;
+    let mut scale = 65_536i64;
+    let mut value = 0i64;
+    for digit in fraction.bytes() {
+        let digit = i64::from(digit.checked_sub(b'0')?);
+        scale /= 10;
+        value += digit * scale;
+        if scale == 0 {
+            break;
+        }
+    }
+    Some((whole * 65_536 + value) as Scaled)
+}
+
 /// Where micro-gs's paths go: straight into the scene's op list.
 struct PathSink<'a> {
     ops: &'a mut Vec<Op>,
