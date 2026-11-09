@@ -488,6 +488,12 @@ impl Walk<'_> {
                     self.flush();
                     x = x.saturating_add(*w);
                 }
+                // A formula's boundary takes `\mathsurround`'s room
+                // (tex.web:12401) and draws nothing.
+                Node::Math(m) => {
+                    self.flush();
+                    x = x.saturating_add(m.width);
+                }
                 Node::Penalty(_) => {}
                 // An insertion takes no room in the list that holds it: its
                 // material belongs to \box<n>, which the page builder fills.
@@ -555,7 +561,8 @@ impl Walk<'_> {
                 | Node::Write(_)
                 | Node::Mark(_)
                 | Node::Adjust(_)
-                | Node::SavePos => {}
+                | Node::SavePos
+                | Node::Math(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;
