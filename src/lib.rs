@@ -67,6 +67,8 @@ pub struct Point {
 /// One step of a path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Segment {
+    /// The start of another subpath.
+    Move(Point),
     /// A straight line to a point.
     Line(Point),
     /// A cubic Bézier curve: two control points and the end point.
@@ -566,6 +568,7 @@ impl micro_gs::Sink for PathSink<'_> {
 
 fn segment(s: &micro_gs::Segment) -> Segment {
     match s {
+        micro_gs::Segment::Move(p) => Segment::Move(Point { x: p.x, y: p.y }),
         micro_gs::Segment::Line(p) => Segment::Line(Point { x: p.x, y: p.y }),
         micro_gs::Segment::Cubic {
             control1,
