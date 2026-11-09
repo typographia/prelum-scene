@@ -218,3 +218,58 @@ fn rule_success_every_op_carries_its_span() {
     });
     assert_eq!(hand.ops()[0].span(), span);
 }
+
+// ----------------------------------------------------------------
+// APsSpecialDrawsAPath
+// ----------------------------------------------------------------
+
+#[test]
+fn rule_success_a_ps_special_draws_a_path() {
+    // pgf's ink is PostScript, not boxes: the walk hands each `ps:` special
+    // to micro-gs, which turns `moveto`/`lineto`/`stroke` into a path at the
+    // page point the special sits at.
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 10),
+        Node::special(b"color push rgb 1 0 0".to_vec()),
+        Node::special(b"ps: pgfo".to_vec()),
+        Node::special(b"ps: 0 0 moveto 10 0 lineto stroke".to_vec()),
+        Node::special(b"color pop".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let paths: Vec<&Op> = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Path { .. }))
+        .collect();
+    assert_eq!(paths.len(), 1, "{:?}", scene.ops());
+    let Op::Path {
+        start,
+        paint,
+        colour,
+        ..
+    } = paths[0]
+    else {
+        unreachable!("filtered");
+    };
+    // The glyph is 10 scaled points wide, so `pgfo` puts the picture's
+    // origin 10 scaled points right of the box.
+    assert_eq!(start.x, 10);
+    assert_eq!(*paint, prelum_scene::Paint::Stroke);
+    assert_eq!(*colour, prelum_scene::Colour::Rgb(255, 0, 0));
+}
+
+#[test]
+fn rule_failure_a_ps_special_draws_a_path_1() {
+    // A special that is not a program -- a `header=` or a `color` -- draws
+    // nothing.
+    let body = page(vec![hbox(vec![
+        Node::special(b"header=foo.pro".to_vec()),
+        Node::special(b"ps: 0 0 moveto 10 0 lineto".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert!(
+        !scene.ops().iter().any(|op| matches!(op, Op::Path { .. })),
+        "{:?}",
+        scene.ops()
+    );
+}

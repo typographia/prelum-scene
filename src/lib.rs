@@ -244,6 +244,7 @@ impl Scene {
                 scene: self,
                 sources: fonts,
                 run: None,
+                gs: micro_gs::Interpreter::new(),
             };
             walk.vlist(&page.list, 0, 0, page.setting);
             walk.flush();
@@ -358,10 +359,64 @@ struct Run {
 }
 
 /// The walk: the scene being built, the source font table, and the run.
+/// Where micro-gs's paths go: straight into the scene's op list.
+struct PathSink<'a> {
+    ops: &'a mut Vec<Op>,
+}
+
+impl micro_gs::Sink for PathSink<'_> {
+    fn path(&mut self, path: micro_gs::Path) {
+        self.ops.push(Op::Path {
+            start: Point {
+                x: path.start.x,
+                y: path.start.y,
+            },
+            segments: path.segments.iter().map(segment).collect(),
+            paint: match path.paint {
+                micro_gs::Paint::Fill => Paint::Fill,
+                micro_gs::Paint::Eofill => Paint::Eofill,
+                micro_gs::Paint::Stroke => Paint::Stroke,
+            },
+            colour: match path.colour {
+                micro_gs::Colour::Gray(g) => Colour::Gray(g),
+                micro_gs::Colour::Rgb(r, g, b) => Colour::Rgb(r, g, b),
+            },
+            width: path.width,
+            dash: path.dash.clone(),
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+}
+
+fn segment(s: &micro_gs::Segment) -> Segment {
+    match s {
+        micro_gs::Segment::Line(p) => Segment::Line(Point { x: p.x, y: p.y }),
+        micro_gs::Segment::Cubic {
+            control1,
+            control2,
+            to,
+        } => Segment::Cubic {
+            control1: Point {
+                x: control1.x,
+                y: control1.y,
+            },
+            control2: Point {
+                x: control2.x,
+                y: control2.y,
+            },
+            to: Point { x: to.x, y: to.y },
+        },
+        micro_gs::Segment::Close => Segment::Close,
+    }
+}
+
 struct Walk<'a> {
     scene: &'a mut Scene,
     sources: &'a [Font],
     run: Option<Run>,
+    /// pgf's `ps:` programs, which draw the figures the box list only
+    /// reserves room for.
+    gs: micro_gs::Interpreter,
 }
 
 impl Walk<'_> {
@@ -511,6 +566,36 @@ impl Walk<'_> {
     }
 
     /// A horizontal list: the cursor moves right, the baseline stays put.
+    /// A `ps:` special: a fragment of pgf's PostScript program.
+    ///
+    /// `ps:` and `ps::` carry the same program; the second colon only asks
+    /// the driver to write it at once, and the scene has no deferred output.
+    /// The special sits at the page point the walk has reached, which is
+    /// where `pgfo` puts the picture's origin.
+    fn special(&mut self, s: &prelum_box::Special, x: Scaled, y: Scaled) {
+        let Ok(text) = std::str::from_utf8(&s.text) else {
+            return;
+        };
+        // The driver's colours are separate specials, and pgf sets them
+        // around the drawing rather than inside it.
+        if self.gs.colour(text) {
+            return;
+        }
+        let Some(rest) = s.text.strip_prefix(b"ps:") else {
+            return;
+        };
+        let text = rest.strip_prefix(b":").unwrap_or(rest);
+        let Ok(text) = std::str::from_utf8(text) else {
+            return;
+        };
+        let at = micro_gs::Point { x, y };
+        let Walk { gs, scene, .. } = self;
+        let mut sink = PathSink {
+            ops: &mut scene.ops,
+        };
+        gs.feed(text, at, &mut sink);
+    }
+
     fn hlist(&mut self, list: &[Node], x: Scaled, baseline: Scaled, setting: GlueSetting) {
         let mut x = x;
         // The glue of a list is rounded as a running total (tex.web:12439).
@@ -575,12 +660,13 @@ impl Walk<'_> {
                 Node::Penalty(_) => {}
                 // An insertion takes no room in the list that holds it: its
                 // material belongs to \box<n>, which the page builder fills.
-                Node::Ins(_)
-                | Node::Mark(_)
-                | Node::Special(_)
-                | Node::Write(_)
-                | Node::Adjust(_)
-                | Node::SavePos => {}
+                Node::Ins(_) | Node::Mark(_) | Node::Write(_) | Node::Adjust(_) | Node::SavePos => {}
+                // A `ps:` special is a piece of pgf's PostScript program; the
+                // ink it draws is not in the box list at all.
+                Node::Special(s) => {
+                    self.flush();
+                    self.special(s, x, baseline);
+                }
                 Node::Discretionary(d) => {
                     self.flush();
                     let width = prelum_box::HList::natural(&d.replace).width;
