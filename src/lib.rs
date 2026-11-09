@@ -776,6 +776,22 @@ impl Walk<'_> {
         if self.gs.colour(text) {
             return;
         }
+        // `\special{! ...}` is the driver's PostScript prologue: the
+        // procedures pgf draws arrows and shadings with.  They are only
+        // definitions, so feeding them costs nothing until something calls
+        // one.
+        if let Some(program) = s.text.strip_prefix(b"!") {
+            let Ok(program) = std::str::from_utf8(program) else {
+                return;
+            };
+            let at = micro_gs::Point { x, y };
+            let Walk { gs, scene, .. } = self;
+            let mut sink = PathSink {
+                ops: &mut scene.ops,
+            };
+            gs.feed(program, at, &mut sink);
+            return;
+        }
         let Some(rest) = s.text.strip_prefix(b"ps:") else {
             return;
         };
