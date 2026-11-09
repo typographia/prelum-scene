@@ -611,6 +611,22 @@ impl Walk<'_> {
         found
     }
 
+    /// A character at the cursor, mapped when a picture frame is open.
+    ///
+    /// Inside a `pgfo` frame pgf puts a glyph at the current DVI point and
+    /// moves it with the picture's transformation, so the run is broken
+    /// there and each glyph is placed where the transformation sends it.
+    fn text_at(&mut self, font: FontId, code: u32, advance: Scaled, x: Scaled, y: Scaled) {
+        if !self.gs.in_picture() {
+            self.glyph(font, code, advance, x, y);
+            return;
+        }
+        let at = self.gs.map_point(micro_gs::Point { x, y });
+        self.flush();
+        self.glyph(font, code, advance, at.x, at.y);
+        self.flush();
+    }
+
     /// A glyph at the cursor, extending the run when it continues.
     fn glyph(&mut self, font: FontId, code: u32, advance: Scaled, x: Scaled, y: Scaled) {
         let continues = matches!(&self.run, Some(run) if run.font == font && run.y == y);
@@ -780,14 +796,14 @@ impl Walk<'_> {
             match node {
                 Node::Glyph(g) => {
                     let font = self.font_id(g.font);
-                    self.glyph(font, g.ch, g.dims.width, x, baseline);
+                    self.text_at(font, g.ch, g.dims.width, x, baseline);
                     x = x.saturating_add(g.dims.width);
                 }
                 // A ligature is one glyph: the scene draws the character it
                 // became, not the characters it replaced.
                 Node::Ligature(l) => {
                     let font = self.font_id(l.font);
-                    self.glyph(font, l.ch, l.dims.width, x, baseline);
+                    self.text_at(font, l.ch, l.dims.width, x, baseline);
                     x = x.saturating_add(l.dims.width);
                 }
                 Node::HList(b) => {
