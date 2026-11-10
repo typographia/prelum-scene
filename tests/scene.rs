@@ -305,8 +305,11 @@ fn rule_success_the_page_sits_on_its_paper() {
     assert_eq!((*x, *y), (7 * PT, 3 * PT));
     match scene.ops().last() {
         Some(Op::PageBreak { width, height, .. }) => {
-            assert_eq!(*width / PT, 614, "the declared width");
-            assert_eq!(*height / PT, 794, "the declared height");
+            // 614.295 pt is 40,258,437 sp exactly: the fraction is 295/1000
+            // of 65536, which is 19,333.12, and a digit at a time would
+            // lose the remainder and land seven scaled points low.
+            assert_eq!(*width, 40_258_437, "the declared width");
+            assert_eq!(*height, 52_099_153, "the declared height");
         }
         other => panic!("the page does not end with a break: {other:?}"),
     }

@@ -563,21 +563,38 @@ fn papersize(page: &VList) -> Option<(Scaled, Scaled)> {
 }
 
 /// A `12.34pt` number as scaled points, the way `\special` writes one.
+///
+/// The fraction is read as an integer over a power of ten and scaled once,
+/// not digit by digit: taking a tenth of 65536 at each step loses the
+/// remainder, and `614.295pt` -- a letter page -- came out seven scaled
+/// points short, which is seven hundredths of a point.
 fn parse_pt(text: &str) -> Option<Scaled> {
     let number = text.trim().strip_suffix("pt")?;
+    let (negative, number) = match number.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, number.strip_prefix('+').unwrap_or(number)),
+    };
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-    let whole: i64 = whole.parse().ok()?;
-    let mut scale = 65_536i64;
-    let mut value = 0i64;
-    for digit in fraction.bytes() {
-        let digit = i64::from(digit.checked_sub(b'0')?);
-        scale /= 10;
-        value += digit * scale;
-        if scale == 0 {
-            break;
-        }
+    let whole: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    if !fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
     }
-    Some((whole * 65_536 + value) as Scaled)
+    let digits: i64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().ok()?
+    };
+    let denominator = 10i64.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    // One point is 65536 scaled points, so the fraction is that many times
+    // `digits / denominator`, rounded to the nearest one.
+    let value = whole
+        .checked_mul(65_536)?
+        .checked_add((digits.checked_mul(65_536)? + denominator / 2) / denominator)?;
+    Scaled::try_from(if negative { -value } else { value }).ok()
 }
 
 /// Where micro-gs's paths go: straight into the scene's op list.
