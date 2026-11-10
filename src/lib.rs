@@ -119,7 +119,7 @@ impl Colour {
 ///
 /// Coordinates are scaled points with the origin at the page's top left
 /// corner, x to the right and y downwards.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Op {
     /// A filled rectangle: a TeX rule.
     Rect {
@@ -148,6 +148,8 @@ pub enum Op {
         width: Scaled,
         /// The dash pattern, empty when the line is solid.
         dash: Vec<Scaled>,
+        /// How much of the page the paint hides, 1 when opaque.
+        opacity: f64,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -561,6 +563,7 @@ impl micro_gs::Sink for PathSink<'_> {
             },
             width: path.width,
             dash: path.dash.clone(),
+            opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
     }
