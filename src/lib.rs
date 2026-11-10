@@ -165,6 +165,11 @@ pub enum Op {
         width: Scaled,
         /// The glyphs, in order.
         glyphs: Vec<PlacedGlyph>,
+        /// The transformation the run is drawn under, when a picture has
+        /// one: dvips draws text with `moveto` and `show` inside the
+        /// current transformation, so a rotated picture rotates its text.
+        /// `x` and `y` are in the picture's own space then, not the page's.
+        matrix: Option<[f64; 6]>,
         /// Where the run came from.
         span: SourceSpan,
     },
@@ -473,6 +478,7 @@ struct Run {
     font: FontId,
     width: i64,
     glyphs: Vec<PlacedGlyph>,
+    matrix: Option<[f64; 6]>,
 }
 
 /// The walk: the scene being built, the source font table, and the run.
@@ -662,15 +668,37 @@ impl Walk<'_> {
             self.glyph(font, code, advance, x, y);
             return;
         }
-        let at = self.gs.map_point(micro_gs::Point { x, y });
-        self.flush();
-        self.glyph(font, code, advance, at.x, at.y);
-        self.flush();
+        // The program's own coordinates, and the matrix that places them:
+        // what dvips's `moveto` + `show` under the CTM means.  The local y
+        // is the program's (up) and the scene's is down, so it is negated.
+        let (local, matrix) = self.gs.text_place(micro_gs::Point { x, y });
+        let keep = self.run.as_ref().map(|run| run.matrix) == Some(Some(matrix));
+        if !keep {
+            self.flush();
+        }
+        self.stack_glyph(font, code, advance, local.x, local.y.saturating_neg(), Some(matrix));
     }
 
     /// A glyph at the cursor, extending the run when it continues.
     fn glyph(&mut self, font: FontId, code: u32, advance: Scaled, x: Scaled, y: Scaled) {
-        let continues = matches!(&self.run, Some(run) if run.font == font && run.y == y);
+        self.stack_glyph(font, code, advance, x, y, None);
+    }
+
+    /// One glyph of a run, starting a new run when the place or the
+    /// transformation changes.
+    fn stack_glyph(
+        &mut self,
+        font: FontId,
+        code: u32,
+        advance: Scaled,
+        x: Scaled,
+        y: Scaled,
+        matrix: Option<[f64; 6]>,
+    ) {
+        let continues = matches!(
+            &self.run,
+            Some(run) if run.font == font && run.y == y && run.matrix == matrix
+        );
         if continues {
             if let Some(run) = &mut self.run {
                 run.glyphs.push(PlacedGlyph { code, advance });
@@ -684,6 +712,7 @@ impl Walk<'_> {
                 font,
                 width: i64::from(advance),
                 glyphs: vec![PlacedGlyph { code, advance }],
+                matrix,
             });
         }
     }
@@ -702,6 +731,7 @@ impl Walk<'_> {
             font: run.font,
             width: prelum_box::clamp(run.width),
             glyphs: run.glyphs,
+            matrix: run.matrix,
             span: SourceSpan::SYNTHETIC,
         });
     }
