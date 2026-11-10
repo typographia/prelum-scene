@@ -676,7 +676,7 @@ impl Walk<'_> {
         if !keep {
             self.flush();
         }
-        self.stack_glyph(font, code, advance, local.x, local.y.saturating_neg(), Some(matrix));
+        self.stack_glyph(font, code, advance, local.x, local.y, Some(matrix));
     }
 
     /// A glyph at the cursor, extending the run when it continues.
@@ -695,9 +695,16 @@ impl Walk<'_> {
         y: Scaled,
         matrix: Option<[f64; 6]>,
     ) {
+        // A run is a sequence of glyphs each where the last one ended.  A
+        // kern between two of them means the next glyph is not at
+        // `x + advance`, and the run has to break there or the kerning of
+        // a formula is lost.
         let continues = matches!(
             &self.run,
-            Some(run) if run.font == font && run.y == y && run.matrix == matrix
+            Some(run) if run.font == font
+                && run.y == y
+                && run.matrix == matrix
+                && run.x.saturating_add(prelum_box::clamp(run.width)) == x
         );
         if continues {
             if let Some(run) = &mut self.run {
