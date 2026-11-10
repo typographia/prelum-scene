@@ -235,7 +235,12 @@ fn rule_success_a_ps_special_draws_a_path() {
         Node::special(b"ps: 0 0 moveto 10 0 lineto stroke".to_vec()),
         Node::special(b"color pop".to_vec()),
     ])]);
-    let scene = Scene::from_page(&body, &fonts());
+    // A picture's frame: dwindle `pgfo`/`pgfc` to what `@beginspecial` and
+    // `@endspecial` do -- put the current point at the DVI cursor and turn
+    // y around -- so the test does not need the dvips prologue.
+    let mut scene = Scene::default();
+    scene.prologue("/pgfo{gsave 1 -1 scale currentpoint translate newpath}def");
+    scene.push_page(&body, &fonts());
     let paths: Vec<&Op> = scene
         .ops()
         .iter()

@@ -342,6 +342,8 @@ impl Scene {
                 run: None,
                 gs: micro_gs::Interpreter::new(),
             };
+            walk.gs
+                .set_page(micro_gs::Point { x: paper.x, y: paper.y });
             for text in &prologue {
                 let Walk { gs, scene, .. } = &mut walk;
                 let mut sink = PathSink {
@@ -831,8 +833,24 @@ impl Walk<'_> {
         let Some(rest) = s.text.strip_prefix(b"ps:") else {
             return;
         };
-        let text = rest.strip_prefix(b":").unwrap_or(rest);
-        let Ok(text) = std::str::from_utf8(text) else {
+        // `ps:` takes the drawing position from the DVI cursor and gives it
+        // back afterwards; `ps::` continues from wherever the last one left
+        // it, and only its `[begin]` marker moves.  That marker is the
+        // driver's, not the language's, so it is read and dropped.
+        let (rest, moves) = match rest.strip_prefix(b":") {
+            Some(text) => (text, false),
+            None => (rest, true),
+        };
+        let mut rest = rest;
+        let mut moves = moves;
+        for marker in [&b"[begin]"[..], &b"[nobreak]"[..], &b"[end]"[..]] {
+            if let Some(after) = rest.strip_prefix(marker) {
+                moves |= marker != b"[end]";
+                rest = after;
+                break;
+            }
+        }
+        let Ok(text) = std::str::from_utf8(rest) else {
             return;
         };
         let at = micro_gs::Point { x, y };
@@ -840,6 +858,9 @@ impl Walk<'_> {
         let mut sink = PathSink {
             ops: &mut scene.ops,
         };
+        if moves {
+            gs.move_to(at);
+        }
         gs.feed(text, at, &mut sink);
     }
 
