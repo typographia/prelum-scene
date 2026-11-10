@@ -365,7 +365,7 @@ impl Scene {
                 };
                 gs.prologue("TeXDict begin 0 0 1000 72 72 () @start clear 0 0 moveto", &mut sink);
             }
-            walk.vlist(&page.list, paper.x, paper.y, page.setting);
+            walk.vlist(&page.list, page.dims, paper.x, paper.y, page.setting);
             walk.flush();
             // The prologue is the document's, not the page's: the next page
             // runs it again.
@@ -806,7 +806,7 @@ impl Walk<'_> {
                 } else {
                     y.saturating_add(b.dims.height)
                 };
-                self.hlist(&b.list, left, baseline, b.setting);
+                self.hlist(&b.list, b.dims, left, baseline, b.setting);
             }
             Node::VList(b) => {
                 let left = if horizontal { x.saturating_add(at) } else { x };
@@ -815,13 +815,14 @@ impl Walk<'_> {
                 } else {
                     y.saturating_add(at)
                 };
-                self.vlist(&b.list, left, top, b.setting);
+                self.vlist(&b.list, b.dims, left, top, b.setting);
             }
             Node::Rule(r) => {
+                let inside = leader.dims();
                 if horizontal {
-                    self.rule_h(r, x.saturating_add(at), y);
+                    self.rule_h(r, inside, x.saturating_add(at), y);
                 } else {
-                    self.rule_v(r, x, y.saturating_add(at));
+                    self.rule_v(r, inside, x, y.saturating_add(at));
                 }
             }
             _ => {}
@@ -829,8 +830,23 @@ impl Walk<'_> {
     }
 
     /// A rule in a horizontal list: its ink straddles the baseline.
-    fn rule_h(&mut self, rule: &prelum_box::Rule, x: Scaled, baseline: Scaled) {
-        let dims = rule.dims;
+    ///
+    /// An empty rule is not drawn at all: tex.web:12425 says
+    /// `if (rule_ht>0)and(rule_wd>0)`, "we don't output empty rules", and a
+    /// box can hold one -- `\pgfuseimage`'s placeholder for a missing file
+    /// has rules whose dimensions are one past `\maxdimen`, and drawing
+    /// them puts a rectangle 224 inches wide on the page.
+    fn rule_h(
+        &mut self,
+        rule: &prelum_box::Rule,
+        inside: prelum_box::Dimensions,
+        x: Scaled,
+        baseline: Scaled,
+    ) {
+        let dims = prelum_box::resolve_rule(rule.dims, inside);
+        if dims.width <= 0 || dims.height.saturating_add(dims.depth) <= 0 {
+            return;
+        }
         self.scene.ops.push(Op::Rect {
             x,
             y: baseline.saturating_sub(dims.height),
@@ -841,8 +857,17 @@ impl Walk<'_> {
     }
 
     /// A rule in a vertical list: it hangs from the cursor.
-    fn rule_v(&mut self, rule: &prelum_box::Rule, x: Scaled, top: Scaled) {
-        let dims = rule.dims;
+    fn rule_v(
+        &mut self,
+        rule: &prelum_box::Rule,
+        inside: prelum_box::Dimensions,
+        x: Scaled,
+        top: Scaled,
+    ) {
+        let dims = prelum_box::resolve_rule(rule.dims, inside);
+        if dims.width <= 0 || dims.height.saturating_add(dims.depth) <= 0 {
+            return;
+        }
         self.scene.ops.push(Op::Rect {
             x,
             y: top,
@@ -918,7 +943,14 @@ impl Walk<'_> {
         gs.feed(text, at, &mut sink);
     }
 
-    fn hlist(&mut self, list: &[Node], x: Scaled, baseline: Scaled, setting: GlueSetting) {
+    fn hlist(
+        &mut self,
+        list: &[Node],
+        inside: prelum_box::Dimensions,
+        x: Scaled,
+        baseline: Scaled,
+        setting: GlueSetting,
+    ) {
         let mut x = x;
         // The glue of a list is rounded as a running total (tex.web:12439).
         let mut running = prelum_box::Running::default();
@@ -939,13 +971,14 @@ impl Walk<'_> {
                 Node::HList(b) => {
                     self.flush();
                     // A positive shift moves the box down (tex.web:21035).
-                    self.hlist(&b.list, x, baseline.saturating_add(b.shift), b.setting);
+                    self.hlist(&b.list, b.dims, x, baseline.saturating_add(b.shift), b.setting);
                     x = x.saturating_add(b.dims.width);
                 }
                 Node::VList(b) => {
                     self.flush();
                     self.vlist(
                         &b.list,
+                        b.dims,
                         x,
                         baseline
                             .saturating_add(b.shift)
@@ -956,7 +989,7 @@ impl Walk<'_> {
                 }
                 Node::Rule(r) => {
                     self.flush();
-                    self.rule_h(r, x, baseline);
+                    self.rule_h(r, inside, x, baseline);
                     x = x.saturating_add(r.dims.width);
                 }
                 Node::Glue(g) => {
@@ -992,7 +1025,7 @@ impl Walk<'_> {
                 Node::Discretionary(d) => {
                     self.flush();
                     let width = prelum_box::HList::natural(&d.replace).width;
-                    self.hlist(&d.replace, x, baseline, setting);
+                    self.hlist(&d.replace, inside, x, baseline, setting);
                     x = x.saturating_add(width);
                 }
             }
@@ -1000,7 +1033,14 @@ impl Walk<'_> {
     }
 
     /// A vertical list: the cursor moves down from the top.
-    fn vlist(&mut self, list: &[Node], x: Scaled, top: Scaled, setting: GlueSetting) {
+    fn vlist(
+        &mut self,
+        list: &[Node],
+        inside: prelum_box::Dimensions,
+        x: Scaled,
+        top: Scaled,
+        setting: GlueSetting,
+    ) {
         let mut y = top;
         let mut running = prelum_box::Running::default();
         for node in list {
@@ -1009,6 +1049,7 @@ impl Walk<'_> {
                     self.flush();
                     self.hlist(
                         &b.list,
+                        b.dims,
                         x.saturating_add(b.shift),
                         y.saturating_add(b.dims.height),
                         b.setting,
@@ -1017,12 +1058,12 @@ impl Walk<'_> {
                 }
                 Node::VList(b) => {
                     self.flush();
-                    self.vlist(&b.list, x.saturating_add(b.shift), y, b.setting);
+                    self.vlist(&b.list, b.dims, x.saturating_add(b.shift), y, b.setting);
                     y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
                 }
                 Node::Rule(r) => {
                     self.flush();
-                    self.rule_v(r, x, y);
+                    self.rule_v(r, inside, x, y);
                     y = y.saturating_add(r.dims.height).saturating_add(r.dims.depth);
                 }
                 Node::Glue(g) => {
@@ -1052,7 +1093,7 @@ impl Walk<'_> {
                 Node::Discretionary(d) => {
                     self.flush();
                     let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;
-                    self.vlist(&d.replace, x, y, setting);
+                    self.vlist(&d.replace, inside, x, y, setting);
                     y = y.saturating_add(height);
                 }
             }
