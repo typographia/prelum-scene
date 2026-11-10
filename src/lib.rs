@@ -774,11 +774,16 @@ impl Walk<'_> {
         if step <= 0 || room <= 0 {
             return;
         }
-        let count = (room / step).max(0);
+        // TeX adds ten units to the room to compensate for the rounding of
+        // the glue and takes them off again at the end (tex.web:12470); a
+        // centred pattern is placed from `leftover/2` of *that*, which is a
+        // few scaled points away from centring the room itself.
+        let space = room.saturating_add(10);
+        let count = (space / step).max(0);
         if count == 0 {
             return;
         }
-        let leftover = room.saturating_sub(count.saturating_mul(step));
+        let leftover = space.saturating_sub(count.saturating_mul(step));
         let (first, spacing) = match l.kind {
             LeaderKind::Normal => (0, step),
             LeaderKind::Centered => (leftover / 2, step),
