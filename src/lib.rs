@@ -253,6 +253,9 @@ pub struct Page<'a> {
 /// A page as a flat, ordered list of ops.
 #[derive(Clone, Debug, Default)]
 pub struct Scene {
+    /// The driver's PostScript prologue, in the order it was given: the
+    /// definitions a picture's program is written against.
+    prologue: Vec<String>,
     fonts: Vec<Font>,
     /// Source font identifier to scene identifier, so the second page that
     /// uses cmr10 reuses the entry the first page made.
@@ -279,6 +282,15 @@ impl Scene {
         let mut scene = Scene::default();
         scene.push_page_on(page, fonts, paper);
         scene
+    }
+
+    /// Add a PostScript prologue, which the next page runs before it draws.
+    ///
+    /// This is dvips's `tex.pro` and the rest: the names a `ps:` program
+    /// calls are defined there, and without it a program that uses one of
+    /// them silently draws nothing.
+    pub fn prologue(&mut self, text: &str) {
+        self.prologue.push(text.to_string());
     }
 
     /// Walk one more page onto the end of the scene.
@@ -323,14 +335,35 @@ impl Scene {
             ..paper
         };
         {
+            let prologue = std::mem::take(&mut self.prologue);
             let mut walk = Walk {
                 scene: self,
                 sources: fonts,
                 run: None,
                 gs: micro_gs::Interpreter::new(),
             };
+            for text in &prologue {
+                let Walk { gs, scene, .. } = &mut walk;
+                let mut sink = PathSink {
+                    ops: &mut scene.ops,
+                };
+                gs.prologue(text, &mut sink);
+            }
+            if !prologue.is_empty() {
+                // `@start` is what dvips's page begins with; it leaves the
+                // resolution and the magnification for `normalscale`.
+                let Walk { gs, scene, .. } = &mut walk;
+                let mut sink = PathSink {
+                    ops: &mut scene.ops,
+                };
+                gs.prologue("TeXDict begin 0 0 1000 72 72 () @start clear 0 0 moveto", &mut sink);
+            }
             walk.vlist(&page.list, paper.x, paper.y, page.setting);
             walk.flush();
+            // The prologue is the document's, not the page's: the next page
+            // runs it again.
+            drop(walk);
+            self.prologue = prologue;
         }
         self.ops.push(Op::PageBreak {
             width: paper.width,
