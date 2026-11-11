@@ -170,6 +170,12 @@ pub enum Op {
         /// current transformation, so a rotated picture rotates its text.
         /// `x` and `y` are in the picture's own space then, not the page's.
         matrix: Option<[f64; 6]>,
+        /// The colour the run is drawn in: dvips's text takes the one the
+        /// last `setgray` or `color` special left, so a red node is red
+        /// through the same machinery a red path is.
+        colour: Colour,
+        /// How much of the page the run hides, 1 when opaque.
+        opacity: f64,
         /// Where the run came from.
         span: SourceSpan,
     },
@@ -479,6 +485,8 @@ struct Run {
     width: i64,
     glyphs: Vec<PlacedGlyph>,
     matrix: Option<[f64; 6]>,
+    colour: Colour,
+    opacity: f64,
 }
 
 /// The walk: the scene being built, the source font table, and the run.
@@ -615,15 +623,20 @@ impl micro_gs::Sink for PathSink<'_> {
                 micro_gs::Paint::Eofill => Paint::Eofill,
                 micro_gs::Paint::Stroke => Paint::Stroke,
             },
-            colour: match path.colour {
-                micro_gs::Colour::Gray(g) => Colour::Gray(g),
-                micro_gs::Colour::Rgb(r, g, b) => Colour::Rgb(r, g, b),
-            },
+            colour: paint_of(path.colour),
             width: path.width,
             dash: path.dash.clone(),
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
+    }
+}
+
+/// The scene's colour for the program's.
+fn paint_of(colour: micro_gs::Colour) -> Colour {
+    match colour {
+        micro_gs::Colour::Gray(g) => Colour::Gray(g),
+        micro_gs::Colour::Rgb(r, g, b) => Colour::Rgb(r, g, b),
     }
 }
 
@@ -716,11 +729,15 @@ impl Walk<'_> {
         // kern between two of them means the next glyph is not at
         // `x + advance`, and the run has to break there or the kerning of
         // a formula is lost.
+        let (program_colour, opacity) = self.gs.current_paint();
+        let colour = paint_of(program_colour);
         let continues = matches!(
             &self.run,
             Some(run) if run.font == font
                 && run.y == y
                 && run.matrix == matrix
+                && run.colour == colour
+                && run.opacity == opacity
                 && run.x.saturating_add(prelum_box::clamp(run.width)) == x
         );
         if continues {
@@ -737,6 +754,8 @@ impl Walk<'_> {
                 width: i64::from(advance),
                 glyphs: vec![PlacedGlyph { code, advance }],
                 matrix,
+                colour,
+                opacity,
             });
         }
     }
@@ -756,6 +775,8 @@ impl Walk<'_> {
             width: prelum_box::clamp(run.width),
             glyphs: run.glyphs,
             matrix: run.matrix,
+            colour: run.colour,
+            opacity: run.opacity,
             span: SourceSpan::SYNTHETIC,
         });
     }
