@@ -141,6 +141,23 @@ pub struct Tiling {
     pub tile: Vec<TileShape>,
 }
 
+/// One painted path of a transparency mask; its luminance is the alpha.
+#[derive(Clone, PartialEq, Debug)]
+pub struct MaskShape {
+    /// Where it starts.
+    pub start: Point,
+    /// The steps that follow.
+    pub segments: Vec<Segment>,
+    /// Whether it is filled or stroked.
+    pub paint: Paint,
+    /// Its colour: luminance is the alpha.
+    pub colour: Colour,
+    /// The line width, for a stroke.
+    pub width: Scaled,
+    /// A gradient it is filled with, when the mask is a fade.
+    pub shading: Option<Shading>,
+}
+
 /// One painted path of a tile.
 #[derive(Clone, PartialEq, Debug)]
 pub struct TileShape {
@@ -234,6 +251,8 @@ pub enum Op {
         tiling: Option<Tiling>,
         /// The blend mode its paint mixes with, from `.setblendmode`.
         blend: Option<String>,
+        /// The transparency mask it is painted through, if one is current.
+        mask: Option<u64>,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -277,6 +296,17 @@ pub enum Op {
         /// Where it came from.
         span: SourceSpan,
     },
+    /// A transparency mask: paint that is an alpha channel.
+    Mask {
+        /// The id later paths use.
+        id: u64,
+        /// The mask's own paint, in page coordinates.
+        shapes: Vec<MaskShape>,
+        /// The matrix that places it, as SVG writes one.
+        matrix: [f64; 6],
+        /// Where it came from.
+        span: SourceSpan,
+    },
     /// The clip opened by the matching `Clip` is over.
     Unclip {
         /// Where it came from.
@@ -303,6 +333,7 @@ impl Op {
     pub fn span(&self) -> SourceSpan {
         match self {
             Op::Rect { span, .. }
+            | Op::Mask { span, .. }
             | Op::Clip { span, .. }
             | Op::Unclip { span }
             | Op::Path { span, .. }
@@ -437,6 +468,15 @@ impl Scene {
         // A caller that knows only where the box sits leaves the size zero,
         // and the box says how big the contents are.
         let height = page.dims.height.saturating_add(page.dims.depth);
+        // dvips treats `\special{!...}` as preamble: it runs before the
+        // page's marks wherever it sits.  Running one in place put a driver
+        // procedure's `def` after the box that called it -- a fading's
+        // `pgfe` at line 16199 against its own `/BP pdfmark` at 67.
+        {
+            let mut hoisted = Vec::new();
+            prologues(&page.list, &mut hoisted);
+            self.prologue.extend(hoisted);
+        }
         let paper = Paper {
             width: if paper.width > 0 {
                 paper.width
@@ -457,22 +497,25 @@ impl Scene {
                 sources: fonts,
                 run: None,
                 gs: micro_gs::Interpreter::new(),
+                masks: 0,
             };
             walk.gs
                 .set_page(micro_gs::Point { x: paper.x, y: paper.y });
             for text in &prologue {
-                let Walk { gs, scene, .. } = &mut walk;
+                let Walk { gs, scene, masks, .. } = &mut walk;
                 let mut sink = PathSink {
                     ops: &mut scene.ops,
+                    masks,
                 };
                 gs.prologue(text, &mut sink);
             }
             if !prologue.is_empty() {
                 // `@start` is what dvips's page begins with; it leaves the
                 // resolution and the magnification for `normalscale`.
-                let Walk { gs, scene, .. } = &mut walk;
+                let Walk { gs, scene, masks, .. } = &mut walk;
                 let mut sink = PathSink {
                     ops: &mut scene.ops,
+                    masks,
                 };
                 gs.prologue("TeXDict begin 0 0 1000 72 72 () @start clear 0 0 moveto", &mut sink);
             }
@@ -713,6 +756,7 @@ fn parse_pt(text: &str) -> Option<Scaled> {
 /// Where micro-gs's paths go: straight into the scene's op list.
 struct PathSink<'a> {
     ops: &'a mut Vec<Op>,
+    masks: &'a mut u64,
 }
 
 impl micro_gs::Sink for PathSink<'_> {
@@ -726,6 +770,18 @@ impl micro_gs::Sink for PathSink<'_> {
             even_odd,
             span: SourceSpan::SYNTHETIC,
         });
+    }
+
+    fn mask(&mut self, paths: Vec<micro_gs::Path>, matrix: [f64; 6]) -> Option<u64> {
+        *self.masks += 1;
+        let id = *self.masks;
+        self.ops.push(Op::Mask {
+            id,
+            shapes: paths.iter().map(mask_shape).collect(),
+            matrix,
+            span: SourceSpan::SYNTHETIC,
+        });
+        Some(id)
     }
 
     fn unclip(&mut self) {
@@ -754,10 +810,27 @@ impl micro_gs::Sink for PathSink<'_> {
             shading: path.shading.as_ref().map(shading_of),
             tiling: path.tiling.as_ref().map(tiling_of),
             blend: path.blend.clone(),
+            mask: path.mask,
 
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
+    }
+}
+
+/// One path of a transparency mask.
+fn mask_shape(path: &micro_gs::Path) -> MaskShape {
+    MaskShape {
+        start: Point { x: path.start.x, y: path.start.y },
+        segments: path.segments.iter().map(segment).collect(),
+        paint: match path.paint {
+            micro_gs::Paint::Fill => Paint::Fill,
+            micro_gs::Paint::Eofill => Paint::Eofill,
+            micro_gs::Paint::Stroke => Paint::Stroke,
+        },
+        colour: paint_of(path.colour),
+        width: path.width,
+        shading: path.shading.as_ref().map(shading_of),
     }
 }
 
@@ -865,6 +938,8 @@ struct Walk<'a> {
     /// pgf's `ps:` programs, which draw the figures the box list only
     /// reserves room for.
     gs: micro_gs::Interpreter,
+    /// How many transparency masks the page has drawn.
+    masks: u64,
 }
 
 impl Walk<'_> {
@@ -1191,14 +1266,19 @@ impl Walk<'_> {
         // procedures pgf draws arrows and shadings with.  They are only
         // definitions, so feeding them costs nothing until something calls
         // one.
+        if s.text.starts_with(b"!") {
+            // Already run as preamble in `from_page`.
+            return;
+        }
         if let Some(program) = s.text.strip_prefix(b"!") {
             let Ok(program) = std::str::from_utf8(program) else {
                 return;
             };
             let at = micro_gs::Point { x, y };
-            let Walk { gs, scene, .. } = self;
+            let Walk { gs, scene, masks, .. } = self;
             let mut sink = PathSink {
                 ops: &mut scene.ops,
+                masks,
             };
             gs.feed(program, at, &mut sink);
             return;
@@ -1227,9 +1307,10 @@ impl Walk<'_> {
             return;
         };
         let at = micro_gs::Point { x, y };
-        let Walk { gs, scene, .. } = self;
+        let Walk { gs, scene, masks, .. } = self;
         let mut sink = PathSink {
             ops: &mut scene.ops,
+            masks,
         };
         if moves {
             gs.move_to(at);
@@ -1391,6 +1472,25 @@ impl Walk<'_> {
                     y = y.saturating_add(height);
                 }
             }
+        }
+    }
+}
+
+/// Every `\special{!...}` under `list`, in document order.
+fn prologues(list: &[Node], out: &mut Vec<String>) {
+    for node in list {
+        match node {
+            Node::Special(special) => {
+                if let Some(text) = special.text.strip_prefix(b"!") {
+                    if let Ok(text) = std::str::from_utf8(text) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            Node::HList(b) => prologues(&b.list, out),
+            Node::VList(b) => prologues(&b.list, out),
+            Node::Ins(b) => prologues(&b.list, out),
+            _ => {}
         }
     }
 }
