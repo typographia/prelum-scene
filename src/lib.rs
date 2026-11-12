@@ -131,6 +131,8 @@ pub enum Shading {
 pub struct Tiling {
     /// The tile's box: its top-left and bottom-right corners.
     pub bbox: [Point; 2],
+    /// Where pattern space's `(0,0)` lands on the page.
+    pub origin: Point,
     /// How far the next tile is across.
     pub xstep: Scaled,
     /// How far the next tile is down.
@@ -767,6 +769,7 @@ fn tiling_of(tiling: &micro_gs::Tiling) -> Tiling {
             point(tiling.bbox[0], tiling.bbox[1]),
             point(tiling.bbox[2], tiling.bbox[3]),
         ],
+        origin: point(tiling.origin[0], tiling.origin[1]),
         xstep: (tiling.xstep * micro_gs::SP_PER_BP).round() as Scaled,
         ystep: (tiling.ystep * micro_gs::SP_PER_BP).round() as Scaled,
         tile: tiling
