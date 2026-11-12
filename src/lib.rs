@@ -95,6 +95,37 @@ pub enum Paint {
     Stroke,
 }
 
+/// A gradient a path is filled with, in page coordinates.
+///
+/// pgf asks for one the way PDF does -- a `/Shading` inside a
+/// `/PatternType 2` pattern -- and the writer turns it into an SVG
+/// `<linearGradient>` or `<radialGradient>`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Shading {
+    /// A colour that runs from one point to another.
+    Linear {
+        /// Where the colour starts.
+        from: Point,
+        /// Where it ends.
+        to: Point,
+        /// The colour at each fraction of the way along, 0 to 1.
+        stops: Vec<(f64, Colour)>,
+    },
+    /// A colour that runs between two circles.
+    Radial {
+        /// The inner circle's centre.
+        from: Point,
+        /// Its radius.
+        from_radius: Scaled,
+        /// The outer circle's centre.
+        to: Point,
+        /// Its radius.
+        to_radius: Scaled,
+        /// The colour at each fraction of the way along.
+        stops: Vec<(f64, Colour)>,
+    },
+}
+
 /// A colour, in the forms the `ps:` operators give it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Colour {
@@ -164,6 +195,9 @@ pub enum Op {
         cap: u8,
         /// How much of the page the paint hides, 1 when opaque.
         opacity: f64,
+        /// A gradient it is filled with, when the program set one instead
+        /// of a flat colour.
+        shading: Option<Shading>,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -681,9 +715,40 @@ impl micro_gs::Sink for PathSink<'_> {
             dash: path.dash.clone(),
             join: path.join,
             cap: path.cap,
+            shading: path.shading.as_ref().map(shading_of),
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
+    }
+}
+
+/// A gradient in the scene's own terms.
+fn shading_of(shading: &micro_gs::Shading) -> Shading {
+    let stops = |stops: &[(f64, micro_gs::Colour)]| {
+        stops
+            .iter()
+            .map(|(at, colour)| (*at, paint_of(*colour)))
+            .collect::<Vec<_>>()
+    };
+    match shading {
+        micro_gs::Shading::Linear { from, to, stops: at } => Shading::Linear {
+            from: Point { x: from.x, y: from.y },
+            to: Point { x: to.x, y: to.y },
+            stops: stops(at),
+        },
+        micro_gs::Shading::Radial {
+            from,
+            from_radius,
+            to,
+            to_radius,
+            stops: at,
+        } => Shading::Radial {
+            from: Point { x: from.x, y: from.y },
+            from_radius: *from_radius as Scaled,
+            to: Point { x: to.x, y: to.y },
+            to_radius: *to_radius as Scaled,
+            stops: stops(at),
+        },
     }
 }
 
