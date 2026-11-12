@@ -232,6 +232,8 @@ pub enum Op {
         shading: Option<Shading>,
         /// A tiling pattern it is filled with instead.
         tiling: Option<Tiling>,
+        /// The blend mode its paint mixes with, from `.setblendmode`.
+        blend: Option<String>,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -751,6 +753,7 @@ impl micro_gs::Sink for PathSink<'_> {
             cap: path.cap,
             shading: path.shading.as_ref().map(shading_of),
             tiling: path.tiling.as_ref().map(tiling_of),
+            blend: path.blend.clone(),
 
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
