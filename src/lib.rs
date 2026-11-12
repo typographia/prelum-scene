@@ -148,6 +148,10 @@ pub enum Op {
         width: Scaled,
         /// The dash pattern, empty when the line is solid.
         dash: Vec<Scaled>,
+        /// The corner join of a stroke: 0 mitre, 1 round, 2 bevel.
+        join: u8,
+        /// The end cap of a stroke: 0 butt, 1 round, 2 projecting.
+        cap: u8,
         /// How much of the page the paint hides, 1 when opaque.
         opacity: f64,
         /// Where it came from.
@@ -626,6 +630,8 @@ impl micro_gs::Sink for PathSink<'_> {
             colour: paint_of(path.colour),
             width: path.width,
             dash: path.dash.clone(),
+            join: path.join,
+            cap: path.cap,
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
