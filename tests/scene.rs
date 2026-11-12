@@ -214,6 +214,8 @@ fn rule_success_every_op_carries_its_span() {
         y: 0,
         width: 1,
         height: 1,
+        colour: prelum_scene::Colour::Gray(0),
+        opacity: 1.0,
         span,
     });
     assert_eq!(hand.ops()[0].span(), span);

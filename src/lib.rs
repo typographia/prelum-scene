@@ -131,6 +131,16 @@ pub enum Op {
         width: Scaled,
         /// The height, downwards.
         height: Scaled,
+        /// The fill colour.  A rule shipped inside a picture takes the
+        /// colour the program left current, so a block is not always black.
+        colour: Colour,
+        /// A turned frame's matrix, when the rule is not axis-aligned.  The
+        /// box is then the rule in its own space and the matrix places it,
+        /// which is what keeps a turned rule a `<rect>` -- the gate counts
+        /// those against the DVI's `setrule`.
+        turn: Option<[f64; 6]>,
+        /// How much of the page the fill hides, 1 when opaque.
+        opacity: f64,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -861,6 +871,81 @@ impl Walk<'_> {
         }
     }
 
+    /// A rule's rectangle, placed where the open frame sends it.
+    ///
+    /// A rule is shipped in the DVI like a glyph, and dvips draws it under
+    /// whatever frame is open, so a `\vrule` inside a node moves with the
+    /// node's picture instead of sitting at its DVI point.  The frame also
+    /// decides the colour: pgf leaves the text's colour current, and a rule
+    /// takes it.
+    fn rule_rect(&mut self, x: Scaled, y: Scaled, width: Scaled, height: Scaled) {
+        if !self.gs.in_picture() {
+            let (colour, opacity) = self.gs.current_paint();
+            self.scene.ops.push(Op::Rect {
+                x,
+                y,
+                width,
+                height,
+                colour: paint_of(colour),
+                turn: None,
+                opacity,
+                span: SourceSpan::SYNTHETIC,
+            });
+            return;
+        }
+        let corner = |x: Scaled, y: Scaled| {
+            let (local, m) = self.gs.text_place(micro_gs::Point { x, y });
+            let (lx, ly) = (
+                f64::from(local.x) / micro_gs::SP_PER_BP,
+                f64::from(local.y) / micro_gs::SP_PER_BP,
+            );
+            Point {
+                x: ((m[4] + m[0] * lx + m[2] * ly) * micro_gs::SP_PER_BP).round() as Scaled,
+                y: ((m[5] + m[1] * lx + m[3] * ly) * micro_gs::SP_PER_BP).round() as Scaled,
+            }
+        };
+        let start = corner(x, y);
+        let across = corner(x.saturating_add(width), y);
+        let behind = corner(x, y.saturating_add(height));
+        let (colour, opacity) = self.gs.current_paint();
+        // A translated or flipped frame keeps the rule axis-aligned and it is
+        // written as it stands; a turned one keeps its own box and hands the
+        // writer the frame's matrix, so a turned rule is still a `<rect>`.
+        let mut placed = (
+            start.x.min(behind.x),
+            start.y.min(across.y),
+            (across.x - start.x).abs(),
+            (behind.y - start.y).abs(),
+        );
+        let mut turn = None;
+        if start.y != across.y || start.x != behind.x {
+            let (local, m) = self.gs.text_place(micro_gs::Point { x, y });
+            let (lx, ly) = (
+                f64::from(local.x) / micro_gs::SP_PER_BP,
+                f64::from(local.y) / micro_gs::SP_PER_BP,
+            );
+            placed = (0, 0, width, height);
+            turn = Some([
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4] + m[0] * lx + m[2] * ly,
+                m[5] + m[1] * lx + m[3] * ly,
+            ]);
+        }
+        self.scene.ops.push(Op::Rect {
+            x: placed.0,
+            y: placed.1,
+            width: placed.2,
+            height: placed.3,
+            colour: paint_of(colour),
+            turn,
+            opacity,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
     /// A rule in a horizontal list: its ink straddles the baseline.
     ///
     /// An empty rule is not drawn at all: tex.web:12425 says
@@ -879,13 +964,12 @@ impl Walk<'_> {
         if dims.width <= 0 || dims.height.saturating_add(dims.depth) <= 0 {
             return;
         }
-        self.scene.ops.push(Op::Rect {
+        self.rule_rect(
             x,
-            y: baseline.saturating_sub(dims.height),
-            width: dims.width,
-            height: dims.height.saturating_add(dims.depth),
-            span: SourceSpan::SYNTHETIC,
-        });
+            baseline.saturating_sub(dims.height),
+            dims.width,
+            dims.height.saturating_add(dims.depth),
+        );
     }
 
     /// A rule in a vertical list: it hangs from the cursor.
@@ -900,13 +984,12 @@ impl Walk<'_> {
         if dims.width <= 0 || dims.height.saturating_add(dims.depth) <= 0 {
             return;
         }
-        self.scene.ops.push(Op::Rect {
+        self.rule_rect(
             x,
-            y: top,
-            width: dims.width,
-            height: dims.height.saturating_add(dims.depth),
-            span: SourceSpan::SYNTHETIC,
-        });
+            top,
+            dims.width,
+            dims.height.saturating_add(dims.depth),
+        );
     }
 
     /// A horizontal list: the cursor moves right, the baseline stays put.
