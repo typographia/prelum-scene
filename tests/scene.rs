@@ -65,6 +65,8 @@ fn rule_success_the_scene_follows_the_list_order() {
             Op::Text { .. } => "text",
             Op::Rect { .. } => "rect",
             Op::Path { .. } => "path",
+            Op::Clip { .. } => "clip",
+            Op::Unclip { .. } => "unclip",
             Op::PageBreak { .. } => "break",
         })
         .collect();
@@ -215,6 +217,7 @@ fn rule_success_every_op_carries_its_span() {
         width: 1,
         height: 1,
         colour: prelum_scene::Colour::Gray(0),
+        turn: None,
         opacity: 1.0,
         span,
     });
