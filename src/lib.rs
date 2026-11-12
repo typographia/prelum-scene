@@ -126,6 +126,36 @@ pub enum Shading {
     },
 }
 
+/// A tiling pattern: one tile, repeated.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Tiling {
+    /// The tile's box: its top-left and bottom-right corners.
+    pub bbox: [Point; 2],
+    /// How far the next tile is across.
+    pub xstep: Scaled,
+    /// How far the next tile is down.
+    pub ystep: Scaled,
+    /// The tile's drawing, in page coordinates.
+    pub tile: Vec<TileShape>,
+}
+
+/// One painted path of a tile.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TileShape {
+    /// Where it starts.
+    pub start: Point,
+    /// The steps that follow.
+    pub segments: Vec<Segment>,
+    /// Whether it is filled or stroked.
+    pub paint: Paint,
+    /// Its colour.
+    pub colour: Colour,
+    /// The line width, for a stroke.
+    pub width: Scaled,
+    /// How much of the page it hides.
+    pub opacity: f64,
+}
+
 /// A colour, in the forms the `ps:` operators give it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Colour {
@@ -198,6 +228,8 @@ pub enum Op {
         /// A gradient it is filled with, when the program set one instead
         /// of a flat colour.
         shading: Option<Shading>,
+        /// A tiling pattern it is filled with instead.
+        tiling: Option<Tiling>,
         /// Where it came from.
         span: SourceSpan,
     },
@@ -716,9 +748,46 @@ impl micro_gs::Sink for PathSink<'_> {
             join: path.join,
             cap: path.cap,
             shading: path.shading.as_ref().map(shading_of),
+            tiling: path.tiling.as_ref().map(tiling_of),
+
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
+    }
+}
+
+/// A tiling pattern in the scene's own terms.
+fn tiling_of(tiling: &micro_gs::Tiling) -> Tiling {
+    let point = |x: f64, y: f64| Point {
+        x: (x * micro_gs::SP_PER_BP).round() as Scaled,
+        y: (y * micro_gs::SP_PER_BP).round() as Scaled,
+    };
+    Tiling {
+        bbox: [
+            point(tiling.bbox[0], tiling.bbox[1]),
+            point(tiling.bbox[2], tiling.bbox[3]),
+        ],
+        xstep: (tiling.xstep * micro_gs::SP_PER_BP).round() as Scaled,
+        ystep: (tiling.ystep * micro_gs::SP_PER_BP).round() as Scaled,
+        tile: tiling
+            .tile
+            .iter()
+            .map(|path| TileShape {
+                start: Point {
+                    x: path.start.x,
+                    y: path.start.y,
+                },
+                segments: path.segments.iter().map(segment).collect(),
+                paint: match path.paint {
+                    micro_gs::Paint::Fill => Paint::Fill,
+                    micro_gs::Paint::Eofill => Paint::Eofill,
+                    micro_gs::Paint::Stroke => Paint::Stroke,
+                },
+                colour: paint_of(path.colour),
+                width: path.width,
+                opacity: path.opacity,
+            })
+            .collect(),
     }
 }
 
