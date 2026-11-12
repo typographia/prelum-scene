@@ -193,6 +193,25 @@ pub enum Op {
         /// Where the run came from.
         span: SourceSpan,
     },
+    /// Everything painted from here until the matching `Unclip` stays
+    /// inside this shape.  pgf clips by narrowing the current path and
+    /// wrapping the drawing in a `pgfs`/`pgfr` scope, so the pair lines up
+    /// with a `gsave`/`grestore`.
+    Clip {
+        /// Where the outline starts.
+        start: Point,
+        /// The steps that follow, closed.
+        segments: Vec<Segment>,
+        /// Whether the even-odd rule decides the inside.
+        even_odd: bool,
+        /// Where it came from.
+        span: SourceSpan,
+    },
+    /// The clip opened by the matching `Clip` is over.
+    Unclip {
+        /// Where it came from.
+        span: SourceSpan,
+    },
     /// The end of a page, and the page's size.
     ///
     /// The builder always writes one after the last op, so a scene is a
@@ -214,6 +233,8 @@ impl Op {
     pub fn span(&self) -> SourceSpan {
         match self {
             Op::Rect { span, .. }
+            | Op::Clip { span, .. }
+            | Op::Unclip { span }
             | Op::Path { span, .. }
             | Op::Text { span, .. }
             | Op::PageBreak { span, .. } => *span,
@@ -625,6 +646,24 @@ struct PathSink<'a> {
 }
 
 impl micro_gs::Sink for PathSink<'_> {
+    fn clip(&mut self, path: micro_gs::Path, even_odd: bool) {
+        self.ops.push(Op::Clip {
+            start: Point {
+                x: path.start.x,
+                y: path.start.y,
+            },
+            segments: path.segments.iter().map(segment).collect(),
+            even_odd,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn unclip(&mut self) {
+        self.ops.push(Op::Unclip {
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
     fn path(&mut self, path: micro_gs::Path) {
         self.ops.push(Op::Path {
             start: Point {
