@@ -67,6 +67,7 @@ fn rule_success_the_scene_follows_the_list_order() {
             Op::Path { .. } => "path",
             Op::Clip { .. } => "clip",
             Op::Unclip { .. } => "unclip",
+            Op::Mask { .. } => "mask",
             Op::PageBreak { .. } => "break",
         })
         .collect();
