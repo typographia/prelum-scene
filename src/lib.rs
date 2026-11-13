@@ -318,6 +318,24 @@ pub enum Op {
         /// Where it came from.
         span: SourceSpan,
     },
+    /// Everything painted from here until the matching `EndGroup` is
+    /// composited as one, at this opacity.  pgf defines a transparency
+    /// group as a form and places it with `/SP pdfmark`; the paint inside
+    /// is opaque and the group carries the alpha, so overlapping strokes
+    /// do not darken where they cross.
+    Group {
+        /// The alpha the group is composited at.
+        opacity: f64,
+        /// The matrix that places it, as SVG writes one.
+        matrix: [f64; 6],
+        /// Where it came from.
+        span: SourceSpan,
+    },
+    /// The group opened by the matching `Group` is over.
+    EndGroup {
+        /// Where it came from.
+        span: SourceSpan,
+    },
     /// The clip opened by the matching `Clip` is over.
     Unclip {
         /// Where it came from.
@@ -347,6 +365,8 @@ impl Op {
             | Op::Mask { span, .. }
             | Op::Clip { span, .. }
             | Op::Unclip { span }
+            | Op::Group { span, .. }
+            | Op::EndGroup { span }
             | Op::Path { span, .. }
             | Op::Text { span, .. }
             | Op::PageBreak { span, .. } => *span,
@@ -797,6 +817,20 @@ impl micro_gs::Sink for PathSink<'_> {
 
     fn unclip(&mut self) {
         self.ops.push(Op::Unclip {
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn group(&mut self, opacity: f64, matrix: [f64; 6]) {
+        self.ops.push(Op::Group {
+            opacity,
+            matrix,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn end_group(&mut self) {
+        self.ops.push(Op::EndGroup {
             span: SourceSpan::SYNTHETIC,
         });
     }
