@@ -154,6 +154,10 @@ pub struct MaskShape {
     pub colour: Colour,
     /// The line width, for a stroke.
     pub width: Scaled,
+    /// The corner join of a stroke: 0 mitre, 1 round, 2 bevel.
+    pub join: u8,
+    /// How far a mitre may run past the join, in line widths.
+    pub miter: f64,
     /// A gradient it is filled with, when the mask is a fade.
     pub shading: Option<Shading>,
 }
@@ -171,6 +175,10 @@ pub struct TileShape {
     pub colour: Colour,
     /// The line width, for a stroke.
     pub width: Scaled,
+    /// The corner join of a stroke: 0 mitre, 1 round, 2 bevel.
+    pub join: u8,
+    /// How far a mitre may run past the join, in line widths.
+    pub miter: f64,
     /// How much of the page it hides.
     pub opacity: f64,
 }
@@ -242,6 +250,9 @@ pub enum Op {
         join: u8,
         /// The end cap of a stroke: 0 butt, 1 round, 2 projecting.
         cap: u8,
+        /// How far a mitre may run past the join, in line widths.  PostScript
+        /// defaults to 10 and pgf raises it with `miter limit=`.
+        miter: f64,
         /// How much of the page the paint hides, 1 when opaque.
         opacity: f64,
         /// A gradient it is filled with, when the program set one instead
@@ -807,6 +818,7 @@ impl micro_gs::Sink for PathSink<'_> {
             dash: path.dash.clone(),
             join: path.join,
             cap: path.cap,
+            miter: path.miter,
             shading: path.shading.as_ref().map(shading_of),
             tiling: path.tiling.as_ref().map(tiling_of),
             blend: path.blend.clone(),
@@ -830,6 +842,8 @@ fn mask_shape(path: &micro_gs::Path) -> MaskShape {
         },
         colour: paint_of(path.colour),
         width: path.width,
+        join: path.join,
+        miter: path.miter,
         shading: path.shading.as_ref().map(shading_of),
     }
 }
@@ -864,6 +878,8 @@ fn tiling_of(tiling: &micro_gs::Tiling) -> Tiling {
                 },
                 colour: paint_of(path.colour),
                 width: path.width,
+                join: path.join,
+                miter: path.miter,
                 opacity: path.opacity,
             })
             .collect(),
