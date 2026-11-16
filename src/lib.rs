@@ -313,6 +313,15 @@ pub enum Op {
         id: u64,
         /// The mask's own paint, in page coordinates.
         shapes: Vec<MaskShape>,
+        /// What the box that defined the fading drew, in page coordinates.
+        ///
+        /// A fading can be made from a picture (`tikzfadingfrompicture`), and
+        /// then its content is DVI -- glyphs, rules -- not PostScript.  dvips
+        /// takes everything between the `/BP` and `/EP` pdfmarks as the
+        /// form's content, so those ops belong to the mask and not to the
+        /// page.  They are already in page coordinates and are drawn without
+        /// the matrix that places the shapes.
+        ops: Vec<Op>,
         /// The matrix that places it, as SVG writes one.
         matrix: [f64; 6],
         /// Where it came from.
@@ -538,22 +547,29 @@ impl Scene {
                 run: None,
                 gs,
                 masks: 0,
+                form_ops: Vec::new(),
             };
             for text in &prologue {
-                let Walk { gs, scene, masks, .. } = &mut walk;
+                let Walk { gs, scene, masks, form_ops, .. } = &mut walk;
+                let page = Point { x: gs.page().x, y: gs.page().y };
                 let mut sink = PathSink {
                     ops: &mut scene.ops,
                     masks,
+                    form_ops,
+                    page,
                 };
                 gs.prologue(text, &mut sink);
             }
             if !prologue.is_empty() {
                 // `@start` is what dvips's page begins with; it leaves the
                 // resolution and the magnification for `normalscale`.
-                let Walk { gs, scene, masks, .. } = &mut walk;
+                let Walk { gs, scene, masks, form_ops, .. } = &mut walk;
+                let page = Point { x: gs.page().x, y: gs.page().y };
                 let mut sink = PathSink {
                     ops: &mut scene.ops,
                     masks,
+                    form_ops,
+                    page,
                 };
                 gs.prologue("TeXDict begin 0 0 1000 72 72 () @start clear 0 0 moveto", &mut sink);
             }
@@ -797,6 +813,11 @@ fn parse_pt(text: &str) -> Option<Scaled> {
 struct PathSink<'a> {
     ops: &'a mut Vec<Op>,
     masks: &'a mut u64,
+    /// The box of the fading being defined, which the mask takes.
+    form_ops: &'a mut Vec<Op>,
+    /// Where the DVI origin sits on the paper, so a box drawn in page
+    /// coordinates can be read in the form's.
+    page: Point,
 }
 
 impl micro_gs::Sink for PathSink<'_> {
@@ -815,9 +836,17 @@ impl micro_gs::Sink for PathSink<'_> {
     fn mask(&mut self, paths: Vec<micro_gs::Path>, matrix: [f64; 6]) -> Option<u64> {
         *self.masks += 1;
         let id = *self.masks;
+        // The box's drawing is in page coordinates, like the shapes, and the
+        // matrix that places the mask expects the form's own space.
+        let (dx, dy) = (self.page.x, self.page.y);
+        let ops: Vec<Op> = std::mem::take(self.form_ops)
+            .into_iter()
+            .map(|op| in_form(op, dx, dy))
+            .collect();
         self.ops.push(Op::Mask {
             id,
             shapes: paths.iter().map(mask_shape).collect(),
+            ops,
             matrix,
             span: SourceSpan::SYNTHETIC,
         });
@@ -906,6 +935,73 @@ fn special_parameters(text: &str) -> (Vec<(&str, f64)>, String) {
         }
     }
     (params, program)
+}
+
+/// A drawing op the fading's box left, read in the form's own space.
+///
+/// The ops come from the walker in page coordinates and the mask's matrix
+/// places the form's space, so the page's own offset is taken out -- the same
+/// shift `mask_form` makes for the shapes.
+fn in_form(op: Op, dx: i32, dy: i32) -> Op {
+    let (bx, by) = (f64::from(dx) / micro_gs::SP_PER_BP, f64::from(dy) / micro_gs::SP_PER_BP);
+    // A run placed by a matrix carries the page's offset in the matrix's
+    // translation; the glyph offsets inside it are local and do not move.
+    let moved = |m: [f64; 6]| [m[0], m[1], m[2], m[3], m[4] - bx, m[5] - by];
+    match op {
+        Op::Text {
+            x,
+            y,
+            font,
+            width,
+            glyphs,
+            matrix,
+            colour,
+            opacity,
+            span,
+        } => {
+            let (x, y) = match matrix {
+                Some(m) => (x, y),
+                None => (x.saturating_sub(dx), y.saturating_sub(dy)),
+            };
+            Op::Text {
+                x,
+                y,
+                font,
+                width,
+                glyphs,
+                matrix: matrix.map(moved),
+                colour,
+                opacity,
+                span,
+            }
+        }
+        Op::Rect {
+            x,
+            y,
+            width,
+            height,
+            colour,
+            turn,
+            opacity,
+            span,
+        } => {
+            let (x, y) = match turn {
+                Some(_) => (x, y),
+                None => (x.saturating_sub(dx), y.saturating_sub(dy)),
+            };
+            Op::Rect {
+                x,
+                y,
+                width,
+                height,
+                colour,
+                turn: turn.map(moved),
+                opacity,
+                span,
+            }
+        }
+        other => other,
+    }
 }
 
 /// One path of a transparency mask.
@@ -1034,6 +1130,12 @@ struct Walk<'a> {
     gs: micro_gs::Interpreter,
     /// How many transparency masks the page has drawn.
     masks: u64,
+    /// What the fading box being defined has drawn so far.
+    ///
+    /// A fading can be made from a picture, and then its content is DVI:
+    /// dvips takes everything between the `/BP` and `/EP` pdfmarks as the
+    /// form, so those ops are the mask's, not the page's.
+    form_ops: Vec<Op>,
 }
 
 impl Walk<'_> {
@@ -1124,6 +1226,19 @@ impl Walk<'_> {
         }
     }
 
+    /// Where a drawing op belongs: the page, or the fading box being defined.
+    ///
+    /// dvips takes everything drawn between the `/BP` and `/EP` pdfmarks as
+    /// the form's content, so a fading made from a picture keeps its box's
+    /// glyphs and rules in the mask instead of putting them on the page.
+    fn emit(&mut self, op: Op) {
+        if self.gs.defining_mask() {
+            self.form_ops.push(op);
+        } else {
+            self.scene.ops.push(op);
+        }
+    }
+
     /// Close the pending run, if any.
     fn flush(&mut self) {
         let Some(run) = self.run.take() else {
@@ -1132,7 +1247,7 @@ impl Walk<'_> {
         if run.glyphs.is_empty() {
             return;
         }
-        self.scene.ops.push(Op::Text {
+        self.emit(Op::Text {
             x: run.x,
             y: run.y,
             font: run.font,
@@ -1229,7 +1344,7 @@ impl Walk<'_> {
     fn rule_rect(&mut self, x: Scaled, y: Scaled, width: Scaled, height: Scaled) {
         if !self.gs.in_picture() {
             let (colour, opacity) = self.gs.current_paint();
-            self.scene.ops.push(Op::Rect {
+            self.emit(Op::Rect {
                 x,
                 y,
                 width,
@@ -1282,7 +1397,7 @@ impl Walk<'_> {
                 m[5] + m[1] * lx + m[3] * ly,
             ]);
         }
-        self.scene.ops.push(Op::Rect {
+        self.emit(Op::Rect {
             x: placed.0,
             y: placed.1,
             width: placed.2,
@@ -1369,10 +1484,13 @@ impl Walk<'_> {
                 return;
             };
             let at = micro_gs::Point { x, y };
-            let Walk { gs, scene, masks, .. } = self;
+            let Walk { gs, scene, masks, form_ops, .. } = self;
+            let page = Point { x: gs.page().x, y: gs.page().y };
             let mut sink = PathSink {
                 ops: &mut scene.ops,
                 masks,
+                form_ops,
+                page,
             };
             gs.feed(program, at, &mut sink);
             return;
@@ -1402,10 +1520,13 @@ impl Walk<'_> {
         };
         let at = micro_gs::Point { x, y };
         let (params, program) = special_parameters(text);
-        let Walk { gs, scene, masks, .. } = self;
+        let Walk { gs, scene, masks, form_ops, .. } = self;
+        let page = Point { x: gs.page().x, y: gs.page().y };
         let mut sink = PathSink {
             ops: &mut scene.ops,
             masks,
+            form_ops,
+            page,
         };
         if moves {
             gs.move_to(at);
