@@ -49,6 +49,49 @@ fn texts(scene: &Scene) -> Vec<&Op> {
 }
 
 #[test]
+fn rule_success_a_name_defined_on_one_page_is_defined_on_the_next() {
+    // dvips runs one PostScript program for the whole job, so a definition
+    // a page makes outlives it.  The graphics state does not: a page that
+    // translated without restoring must not move the next page's drawing.
+    let first = page(vec![hbox(vec![Node::special(
+        b"ps: /w 12 def 100 100 translate".to_vec(),
+    )])]);
+    let second = page(vec![hbox(vec![Node::special(
+        b"ps: 0 0 moveto 10 0 lineto w setlinewidth stroke".to_vec(),
+    )])]);
+    let mut scene = Scene::default();
+    scene.push_page(&first, &fonts());
+    scene.push_page(&second, &fonts());
+    let paths: Vec<(i32, i32)> = scene
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            Op::Path { width, start, .. } => Some((*width, start.x)),
+            _ => None,
+        })
+        .collect();
+    // The same two specials on one page are the reference for the width.
+    let together = page(vec![
+        hbox(vec![Node::special(b"ps: /w 12 def".to_vec())]),
+        hbox(vec![Node::special(
+            b"ps: 0 0 moveto 10 0 lineto w setlinewidth stroke".to_vec(),
+        )]),
+    ]);
+    let same_page = Scene::from_page(&together, &fonts());
+    let Op::Path { width, .. } = same_page
+        .ops()
+        .iter()
+        .find(|op| matches!(op, Op::Path { .. }))
+        .expect("a path")
+    else {
+        unreachable!()
+    };
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].0, *width, "the width is the first page's");
+    assert_eq!(paths[0].1, 0, "the second page is not translated");
+}
+
+#[test]
 fn rule_success_the_scene_follows_the_list_order() {
     // A page of three nodes: a line, a rule, a line.  The rule is between the
     // lines in the list, so it is between them in the scene.

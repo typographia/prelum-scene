@@ -429,7 +429,7 @@ pub struct Page<'a> {
 }
 
 /// A page as a flat, ordered list of ops.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Scene {
     /// The driver's PostScript prologue, in the order it was given: the
     /// definitions a picture's program is written against.
@@ -439,6 +439,13 @@ pub struct Scene {
     /// uses cmr10 reuses the entry the first page made.
     ids: Vec<Option<FontId>>,
     ops: Vec<Op>,
+    /// The document's PostScript interpreter.
+    ///
+    /// dvips runs one PostScript program for the whole job, so a name a
+    /// page defines is still defined on the next one.  The interpreter is
+    /// therefore the scene's, not the page's; only the graphics state is
+    /// reset between pages.
+    gs: micro_gs::Interpreter,
 }
 
 impl Scene {
@@ -523,15 +530,15 @@ impl Scene {
         };
         {
             let prologue = std::mem::take(&mut self.prologue);
+            let mut gs = std::mem::take(&mut self.gs);
+            gs.new_page(micro_gs::Point { x: paper.x, y: paper.y });
             let mut walk = Walk {
                 scene: self,
                 sources: fonts,
                 run: None,
-                gs: micro_gs::Interpreter::new(),
+                gs,
                 masks: 0,
             };
-            walk.gs
-                .set_page(micro_gs::Point { x: paper.x, y: paper.y });
             for text in &prologue {
                 let Walk { gs, scene, masks, .. } = &mut walk;
                 let mut sink = PathSink {
@@ -552,9 +559,11 @@ impl Scene {
             }
             walk.vlist(&page.list, page.dims, paper.x, paper.y, page.setting);
             walk.flush();
-            // The prologue is the document's, not the page's: the next page
-            // runs it again.
-            drop(walk);
+            // The interpreter is the document's, and the prologue is
+            // replayed so that a page which hoisted a later driver special
+            // sees its definitions.
+            let Walk { gs, .. } = walk;
+            self.gs = gs;
             self.prologue = prologue;
         }
         self.ops.push(Op::PageBreak {
