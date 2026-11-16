@@ -49,6 +49,32 @@ fn texts(scene: &Scene) -> Vec<&Op> {
 }
 
 #[test]
+fn rule_success_a_special_takes_its_parameters_out_of_the_program() {
+    // dvips reads `llx=`, `hscale=` and friends out of the special's text and
+    // hands them to the prologue, so they never reach the program.  A body
+    // with a parameter is not the same drawing as one without.
+    let plain = page(vec![hbox(vec![Node::special(
+        b"ps: @beginspecial 4 pgfw 0 0 moveto 10 0 lineto stroke".to_vec(),
+    )])]);
+    let scaled = page(vec![hbox(vec![Node::special(
+        b"ps: hscale=2 vscale=2 @beginspecial 4 pgfw 0 0 moveto 10 0 lineto stroke".to_vec(),
+    )])]);
+    let bare = Scene::from_page(&plain, &fonts());
+    let wide = Scene::from_page(&scaled, &fonts());
+    let width = |scene: &Scene| {
+        scene
+            .ops()
+            .iter()
+            .find_map(|op| match op {
+                Op::Path { width, .. } => Some(*width),
+                _ => None,
+            })
+            .expect("a path")
+    };
+    assert_eq!(width(&wide), 2 * width(&bare), "the frame's scale doubles the pen");
+}
+
+#[test]
 fn rule_success_a_name_defined_on_one_page_is_defined_on_the_next() {
     // dvips runs one PostScript program for the whole job, so a definition
     // a page makes outlives it.  The graphics state does not: a page that

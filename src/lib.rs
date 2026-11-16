@@ -873,6 +873,41 @@ impl micro_gs::Sink for PathSink<'_> {
     }
 }
 
+/// Split dvips's `llx=72` parameters off a `ps:` special's program.
+///
+/// dvips reads the key/value pairs out of the special's text and hands the
+/// numbers to the prologue; what is left is the program.  Only plain numbers
+/// are taken (`hsize=10cm` is dvips's unit syntax and is left alone), and a
+/// `psfile=` the engine cannot read stays in the program, where it is
+/// recorded as a name nothing answered.
+fn special_parameters(text: &str) -> (Vec<(&str, f64)>, String) {
+    const NAMES: [&str; 14] = [
+        "llx", "lly", "urx", "ury", "hsize", "vsize", "hoffset", "voffset", "hscale", "vscale",
+        "angle", "clip", "rwi", "rhi",
+    ];
+    let mut params = Vec::new();
+    let mut program = String::new();
+    for token in text.split_whitespace() {
+        let mut taken = false;
+        if let Some((name, value)) = token.split_once('=') {
+            let key = name.to_ascii_lowercase();
+            if NAMES.contains(&key.as_str()) {
+                if let Ok(number) = value.parse::<f64>() {
+                    params.push((name, number));
+                    taken = true;
+                }
+            }
+        }
+        if !taken {
+            if !program.is_empty() {
+                program.push(' ');
+            }
+            program.push_str(token);
+        }
+    }
+    (params, program)
+}
+
 /// One path of a transparency mask.
 fn mask_shape(path: &micro_gs::Path) -> MaskShape {
     MaskShape {
@@ -1366,6 +1401,7 @@ impl Walk<'_> {
             return;
         };
         let at = micro_gs::Point { x, y };
+        let (params, program) = special_parameters(text);
         let Walk { gs, scene, masks, .. } = self;
         let mut sink = PathSink {
             ops: &mut scene.ops,
@@ -1374,7 +1410,10 @@ impl Walk<'_> {
         if moves {
             gs.move_to(at);
         }
-        gs.feed(text, at, &mut sink);
+        for (name, value) in params {
+            gs.special_param(name, value);
+        }
+        gs.feed(&program, at, &mut sink);
     }
 
     fn hlist(
