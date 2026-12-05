@@ -140,8 +140,7 @@ fn rule_success_the_scene_follows_the_list_order() {
             Op::Group { .. } => "group",
             Op::EndGroup { .. } => "end-group",
             Op::PageBreak { .. } => "break",
-            // A mask is a fading's alpha channel; this page has none.
-            Op::Mask { .. } => "mask",
+            Op::Image { .. } => "image",
         })
         .collect();
     assert_eq!(kinds, ["text", "rect", "text", "break"]);
@@ -343,6 +342,50 @@ fn rule_success_a_ps_special_draws_a_path() {
 }
 
 #[test]
+fn rule_success_a_pdf_special_draws_a_path() {
+    // Under `xetex` pgf draws through dvipdfmx specials: a `pdf:bcontent`,
+    // one `pdf:code` per PDF operator, a `pdf:econtent`.  PDF's path and
+    // colour operators are PostScript's with shorter names, so the walk
+    // renames them and feeds the text to micro-gs, which is what turns
+    // `m`/`l`/`S` into a path.
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 10),
+        Node::special(b"pdf:bcontent".to_vec()),
+        Node::special(b"pdf:code q".to_vec()),
+        Node::special(b"pdf:code 1 0 0 RG".to_vec()),
+        Node::special(b"pdf:code 0.39851 w".to_vec()),
+        Node::special(b"pdf:code 0 0 m".to_vec()),
+        Node::special(b"pdf:code 28.34645 0 l".to_vec()),
+        Node::special(b"pdf:code 28.34645 28.34645 l".to_vec()),
+        Node::special(b"pdf:code S".to_vec()),
+        Node::special(b"pdf:code Q".to_vec()),
+        Node::special(b"pdf:econtent".to_vec()),
+    ])]);
+    let mut scene = Scene::default();
+    scene.push_page(&body, &fonts());
+    let paths: Vec<&Op> = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Path { .. }))
+        .collect();
+    assert_eq!(paths.len(), 1, "{:?}", scene.ops());
+    let Op::Path {
+        segments,
+        paint,
+        colour,
+        width,
+        ..
+    } = paths[0]
+    else {
+        unreachable!("filtered");
+    };
+    assert_eq!(segments.len(), 2, "two line segments");
+    assert_eq!(*paint, prelum_scene::Paint::Stroke);
+    assert_eq!(*colour, prelum_scene::Colour::Rgb(255, 0, 0));
+    assert_eq!(*width, 26_215, "0.39851bp in scaled points");
+}
+
+#[test]
 fn rule_failure_a_ps_special_draws_a_path_1() {
     // A special that is not a program -- a `header=` or a `color` -- draws
     // nothing.
@@ -424,4 +467,137 @@ fn a_tag_lowers_to_nothing() {
     let plain_scene = Scene::from_page(&plain, &fonts());
     let tagged_scene = Scene::from_page(&tagged, &fonts());
     assert_eq!(plain_scene.ops(), tagged_scene.ops());
+}
+
+// ----------------------------------------------------------------
+// APDFShadingFillsItsForm
+// ----------------------------------------------------------------
+
+/// A form, its shading resource and its use, the way pgf's dvipdfmx driver
+/// writes them.
+fn shading_specials(name: &str) -> Vec<Node> {
+    vec![
+        Node::special(format!("pdf:bxobj @{name} width 50pt height 20pt").into_bytes()),
+        Node::special(
+            b"pdf:put @resources << /Shading << /Sh << /ShadingType 2 \
+              /ColorSpace /DeviceRGB /Coords [0 0 50 0] \
+              /Function << /FunctionType 2 /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>"
+                .to_vec(),
+        ),
+        Node::special(b"pdf:code /Sh sh".to_vec()),
+        Node::special(b"pdf:exobj".to_vec()),
+        Node::special(format!("pdf:uxobj @{name}").into_bytes()),
+    ]
+}
+
+#[test]
+fn rule_success_a_pdf_shading_fills_its_form() {
+    // dvipdfmx draws a shading as a form: a box, a resource naming the
+    // shading, a `sh` that paints it, and a `uxobj` that places the form at
+    // the cursor.  The form's own space has its origin at the box's lower
+    // left corner and y up, and the scene grows down, so the shading's axis
+    // and the box are both read against the box's height.
+    let body = page(vec![hbox(
+        std::iter::once(glyph(0, u32::from(b'a'), 10))
+            .chain(shading_specials("pgfshade1"))
+            .collect(),
+    )]);
+    let scene = Scene::from_page(&body, &fonts());
+    let mut ops = scene
+        .ops()
+        .iter()
+        .filter(|op| !matches!(op, Op::Text { .. }));
+    let Some(Op::Group {
+        matrix, opacity, ..
+    }) = ops.next()
+    else {
+        panic!("the form is not a group: {:?}", scene.ops());
+    };
+    assert_eq!(*opacity, 1.0);
+    // The box's lower left corner is the cursor -- ten scaled points right
+    // of the page's, on the baseline -- and its top edge is 20 pt above it.
+    // A matrix is written in big points, which is what the writer's
+    // coordinates are: 20 TeX points are 19.925 of them.
+    let per_bp = 65_536.0 * 7227.0 / 7200.0;
+    assert_eq!(
+        *matrix,
+        [1.0, 0.0, 0.0, 1.0, 10.0 / per_bp, -20.0 * 65_536.0 / per_bp],
+        "the form's placement"
+    );
+    let Some(Op::Path {
+        start,
+        segments,
+        shading,
+        ..
+    }) = ops.next()
+    else {
+        panic!("the form does not paint: {:?}", scene.ops());
+    };
+    // The box in the form's space: 0,0 at its top left, y down.
+    assert_eq!((start.x, start.y), (0, 0));
+    assert!(matches!(segments[0], prelum_scene::Segment::Line(p) if p.x == 50 * PT && p.y == 0));
+    assert!(matches!(segments[2], prelum_scene::Segment::Line(p) if p.x == 0 && p.y == 20 * PT));
+    let Some(prelum_scene::Shading::Linear { from, to, stops }) = shading else {
+        panic!("the box is not shaded: {shading:?}");
+    };
+    // The coords [0 0 50 0] against a 20 pt box: the axis runs along the
+    // box's bottom edge, 20 pt below the local origin.
+    // The coords are in big points and the box in TeX points, so the axis
+    // reaches just past the box's width, as it does in the corpus.
+    assert_eq!((from.x, from.y), (0, 20 * PT));
+    assert_eq!((to.x, to.y), ((50.0 * per_bp).round() as i32, 20 * PT));
+    assert_eq!(
+        *stops,
+        vec![
+            (0.0, prelum_scene::Colour::Rgb(255, 0, 0)),
+            (1.0, prelum_scene::Colour::Rgb(0, 0, 255)),
+        ]
+    );
+    assert!(
+        matches!(ops.next(), Some(Op::EndGroup { .. })),
+        "the group is closed"
+    );
+}
+
+#[test]
+fn rule_failure_a_form_no_use_names_draws_nothing() {
+    // A soft mask is a form that only a resource dictionary names: it is
+    // never placed, so its content is not page content.
+    let body = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 10),
+        Node::special(b"pdf:bxobj @pgfsmask1 width 50pt height 20pt".to_vec()),
+        Node::special(b"pdf:code q".to_vec()),
+        Node::special(b"pdf:uxobj @pgfshade1".to_vec()),
+        Node::special(b"pdf:code Q".to_vec()),
+        Node::special(b"pdf:exobj".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert!(
+        !scene
+            .ops()
+            .iter()
+            .any(|op| matches!(op, Op::Path { .. } | Op::Group { .. })),
+        "{:?}",
+        scene.ops()
+    );
+}
+
+#[test]
+fn rule_success_a_special_in_a_vertical_list_is_drawn() {
+    // dvips reads a special where it sits in the page, and pgf puts a
+    // shading's use inside a vertical box that holds little else.  A walk
+    // that only looks at horizontal lists leaves the shading out.
+    let body = page(vec![Node::VList(VList::packed(
+        vec![Node::special(
+            b"ps: 0 0 moveto 10 0 lineto stroke".to_vec(),
+        )],
+        Target::Natural,
+        0,
+    ))]);
+    let scene = Scene::from_page(&body, &fonts());
+    assert!(
+        scene.ops().iter().any(|op| matches!(op, Op::Path { .. })),
+        "{:?}",
+        scene.ops()
+    );
 }

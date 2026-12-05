@@ -23,6 +23,20 @@ pub use prelum_input::SourceSpan;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct FontId(pub u16);
 
+/// How a glyph's [`PlacedGlyph::code`] is read.
+///
+/// A TFM code is a slot in the font's encoding; an OpenType glyph id is the
+/// glyph the cmap chose.  The scene carries which one a font uses so a writer
+/// never has to guess (docs/12 7.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CodeSpace {
+    /// A TFM code, as `pdftex` sets and as the DVI writer writes.
+    #[default]
+    Tex,
+    /// A glyph id, as `xetex` sets from an OpenType font.
+    GlyphId,
+}
+
 /// A font the scene refers to.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Font {
@@ -43,16 +57,23 @@ impl Default for Font {
     }
 }
 
-/// One glyph of a text run: the character code and the advance it took.
+/// One glyph of a text run: the code, the advance it took, and any offset a
+/// shaper gave it.
 ///
 /// The advance is resolved: it is the width the layout gave the glyph, after
 /// any ligature or kern.  Nothing downstream measures a font.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PlacedGlyph {
-    /// The character code in the font, which is a TFM code, not Unicode.
+    /// The code in the font: a TFM code, or a glyph id, as the font's
+    /// [`CodeSpace`] says.
     pub code: u32,
     /// The horizontal advance, in scaled points.
     pub advance: Scaled,
+    /// How far a shaper moved the glyph from the pen position, rightwards.
+    /// Zero until shaping exists.
+    pub x_offset: Scaled,
+    /// How far a shaper moved the glyph from the baseline, upwards.
+    pub y_offset: Scaled,
 }
 
 /// A point on the page, in scaled points from its top left corner, y down.
@@ -121,6 +142,16 @@ pub enum Shading {
         to: Point,
         /// Its radius.
         to_radius: Scaled,
+        /// Shading space (big points) to the page (big points), when the
+        /// frame is not a similarity.
+        ///
+        /// pgf fits a ball to its path with a `concat` that is often not
+        /// square -- a wide node stretches the ball sideways -- and the
+        /// format then has an ellipse where we would keep one radius.  The
+        /// circles above are in *shading* space when this is set, and the
+        /// frame is what puts them on the page; SVG says the same thing
+        /// with `gradientTransform`.
+        affine: Option<[f64; 6]>,
         /// The colour at each fraction of the way along.
         stops: Vec<(f64, Colour)>,
     },
@@ -139,6 +170,9 @@ pub struct Tiling {
     pub ystep: Scaled,
     /// The tile's drawing, in page coordinates.
     pub tile: Vec<TileShape>,
+    /// Whether the pattern came from a PDF content stream: its `/BBox`
+    /// may exceed the step, so neighbouring cells paint over one another.
+    pub pdf_space: bool,
 }
 
 /// One painted path of a transparency mask; its luminance is the alpha.
@@ -232,6 +266,24 @@ pub enum Op {
         /// Where it came from.
         span: SourceSpan,
     },
+    /// A bitmap: a `psfile=` the engine could read.
+    Image {
+        /// The image's top-left corner on the page.
+        origin: Point,
+        /// The top edge, as a vector: the width and the frame's turn.
+        u: Point,
+        /// The left edge, as a vector.
+        v: Point,
+        /// The file's own bytes, which the writer hands to the reader.
+        data: std::sync::Arc<[u8]>,
+        /// What those bytes are, as a media type.
+        mime: &'static str,
+        /// Whether the writer should interpolate when it scales the bitmap:
+        /// a shading's samples are a continuous colour, a `psfile=` is not.
+        interpolate: bool,
+        /// Where it came from.
+        span: SourceSpan,
+    },
     /// A path: one `\draw` or `\fill` of a figure.
     Path {
         /// Where the path starts.
@@ -279,6 +331,12 @@ pub enum Op {
         width: Scaled,
         /// The glyphs, in order.
         glyphs: Vec<PlacedGlyph>,
+        /// The characters as written, for a shaped run.
+        ///
+        /// Text mode cannot invert a substitution -- `fi` is one glyph, and no
+        /// reverse cmap returns the string the author wrote -- so a shaped run
+        /// carries the text itself (docs/12 7.1).
+        text: Option<Vec<u32>>,
         /// The transformation the run is drawn under, when a picture has
         /// one: dvips draws text with `moveto` and `show` inside the
         /// current transformation, so a rotated picture rotates its text.
@@ -371,6 +429,7 @@ impl Op {
     pub fn span(&self) -> SourceSpan {
         match self {
             Op::Rect { span, .. }
+            | Op::Image { span, .. }
             | Op::Mask { span, .. }
             | Op::Clip { span, .. }
             | Op::Unclip { span }
@@ -444,6 +503,8 @@ pub struct Scene {
     /// definitions a picture's program is written against.
     prologue: Vec<String>,
     fonts: Vec<Font>,
+    /// How each scene font's codes are read, in the same order as `fonts`.
+    code_spaces: Vec<CodeSpace>,
     /// Source font identifier to scene identifier, so the second page that
     /// uses cmr10 reuses the entry the first page made.
     ids: Vec<Option<FontId>>,
@@ -470,11 +531,24 @@ impl Scene {
         scene
     }
 
+    /// Where a `psfile=` may be looked for.
+    pub fn add_input_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        self.gs.add_input_dir(dir);
+    }
+
     /// Walk a page box onto a sheet of the given paper.
     #[must_use]
     pub fn from_page_on(page: &VList, fonts: &[Font], paper: Paper) -> Scene {
         let mut scene = Scene::default();
         scene.push_page_on(page, fonts, paper);
+        scene
+    }
+
+    /// Walk a page box whose source fonts carry their code spaces.
+    #[must_use]
+    pub fn from_page_coded(page: &VList, fonts: &[Font], spaces: &[CodeSpace]) -> Scene {
+        let mut scene = Scene::default();
+        scene.push_page_inner(page, fonts, spaces, Paper::tight(page));
         scene
     }
 
@@ -501,6 +575,30 @@ impl Scene {
     /// the page carries the paper, so a writer draws a sheet rather than a
     /// cropped box.
     pub fn push_page_on(&mut self, page: &VList, fonts: &[Font], paper: Paper) {
+        self.push_page_inner(page, fonts, &[], paper);
+    }
+
+    /// The same, with each source font's code space.
+    ///
+    /// `spaces` is indexed by the font identifier, like `fonts`; a missing
+    /// entry reads as a TFM's.
+    pub fn push_page_on_coded(
+        &mut self,
+        page: &VList,
+        fonts: &[Font],
+        spaces: &[CodeSpace],
+        paper: Paper,
+    ) {
+        self.push_page_inner(page, fonts, spaces, paper);
+    }
+
+    fn push_page_inner(
+        &mut self,
+        page: &VList,
+        fonts: &[Font],
+        spaces: &[CodeSpace],
+        paper: Paper,
+    ) {
         // A document says how big its paper is with `\special{papersize=}`,
         // which is what dvips reads too (the `.pro` files write it).  The
         // box knows only `\vsize`.
@@ -541,15 +639,32 @@ impl Scene {
             let prologue = std::mem::take(&mut self.prologue);
             let mut gs = std::mem::take(&mut self.gs);
             gs.new_page(micro_gs::Point { x: paper.x, y: paper.y });
+            gs.set_paper(paper.width, paper.height);
             let mut walk = Walk {
                 scene: self,
                 sources: fonts,
+                spaces,
                 run: None,
                 gs,
                 masks: 0,
                 form_ops: Vec::new(),
+                pdf_form: None,
+                pdf_forms: Vec::new(),
+                pdf_shadings: Vec::new(),
+                pdf_streams: Vec::new(),
+                pdf_gstates: Vec::new(),
+                pdf_patterns: Vec::new(),
+                pdf_alpha: 1.0,
             };
-            for text in &prologue {
+            // dvips concatenates the page's `\special{!...}` preamble into
+            // one program before the page draws, and the program's
+            // `TeXDict begin`/`SDict begin` are only balanced at the *end*
+            // of it.  Running the pieces one by one lets each piece's
+            // trailing `end`s pull the scaffolding down again, and then the
+            // page's own `ps:` specials define `pgf@refx` and friends in a
+            // dictionary that is not on the stack when a fading is placed.
+            {
+                let joined = prologue.join("\n");
                 let Walk { gs, scene, masks, form_ops, .. } = &mut walk;
                 let page = Point { x: gs.page().x, y: gs.page().y };
                 let mut sink = PathSink {
@@ -558,7 +673,7 @@ impl Scene {
                     form_ops,
                     page,
                 };
-                gs.prologue(text, &mut sink);
+                gs.prologue(&joined, &mut sink);
             }
             if !prologue.is_empty() {
                 // `@start` is what dvips's page begins with; it leaves the
@@ -618,9 +733,25 @@ impl Scene {
     /// [`Scene::push_page`] does this on first use; a caller that builds a
     /// scene by hand needs it to name a font at all.
     pub fn add_font(&mut self, font: Font) -> FontId {
+        self.add_font_in(font, CodeSpace::Tex)
+    }
+
+    /// Enter a font whose codes are read in `space`.
+    pub fn add_font_in(&mut self, font: Font, space: CodeSpace) -> FontId {
         let id = FontId(u16::try_from(self.fonts.len()).unwrap_or(u16::MAX));
         self.fonts.push(font);
+        self.code_spaces.push(space);
         id
+    }
+
+    /// How a font's codes are read.  A font the scene does not know reads as
+    /// a TFM's, which is what every `pdftex` document uses.
+    #[must_use]
+    pub fn code_space(&self, id: FontId) -> CodeSpace {
+        self.code_spaces
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// The pages, split at their breaks.
@@ -688,6 +819,7 @@ struct Run {
     font: FontId,
     width: i64,
     glyphs: Vec<PlacedGlyph>,
+    text: Option<Vec<u32>>,
     matrix: Option<[f64; 6]>,
     colour: Colour,
     opacity: f64,
@@ -873,7 +1005,65 @@ impl micro_gs::Sink for PathSink<'_> {
         });
     }
 
+    fn image(&mut self, image: micro_gs::Image) {
+        self.ops.push(Op::Image {
+            origin: Point {
+                x: image.origin.x,
+                y: image.origin.y,
+            },
+            u: Point {
+                x: image.u.x,
+                y: image.u.y,
+            },
+            v: Point {
+                x: image.v.x,
+                y: image.v.y,
+            },
+            data: image.data,
+            mime: image.mime,
+            interpolate: image.interpolate,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
     fn path(&mut self, path: micro_gs::Path) {
+        // A fade covers the shape it fades: pgf builds the mask's matrix from
+        // that shape's box, and the driver's mask is the 100x100 box around
+        // it.  The engine records the box where the fading was *defined* and
+        // the ramp where the page anchors it, so a box that was laid out one
+        // box away leaves the mask's alpha off the fill altogether
+        // (`tikz-transparency/019` and `020`).  When the mask's box lies
+        // entirely off the paint it was set for, it is moved onto it; a mask
+        // that overlaps its paint at all is left where the fade put it.
+        if let Some(id) = path.mask {
+            let painted = path_bounds(
+                &Point {
+                    x: path.start.x,
+                    y: path.start.y,
+                },
+                &path.segments.iter().map(segment).collect::<Vec<_>>(),
+            );
+            for op in self.ops.iter_mut().rev() {
+                let Op::Mask { id: masked, shapes, matrix, .. } = op else {
+                    continue;
+                };
+                if *masked != id || shapes.is_empty() {
+                    continue;
+                }
+                let box_ = mask_bounds(shapes, *matrix);
+                let apart = painted.2 < box_.0
+                    || painted.0 > box_.2
+                    || painted.3 < box_.1
+                    || painted.1 > box_.3;
+                if apart {
+                    matrix[4] += f64::from(middle(painted.0, painted.2) - middle(box_.0, box_.2))
+                        / micro_gs::SP_PER_BP;
+                    matrix[5] += f64::from(middle(painted.1, painted.3) - middle(box_.1, box_.3))
+                        / micro_gs::SP_PER_BP;
+                }
+                break;
+            }
+        }
         self.ops.push(Op::Path {
             start: Point {
                 x: path.start.x,
@@ -902,6 +1092,663 @@ impl micro_gs::Sink for PathSink<'_> {
     }
 }
 
+/// PDF's operator names, which are PostScript's with the vowels taken out.
+///
+/// `pdf:code` carries a fragment of a PDF content stream.  The path and
+/// colour operators are the PostScript ones -- `m` is `moveto`, `S` is
+/// `stroke`, `RG` is `setrgbcolor` -- so a fragment becomes a program by
+/// renaming each operator.  The few PDF operators with no counterpart
+/// (`re`, `f*`, the shading and text operators) are left as they are; the
+/// interpreter reports an unknown name the way it reports any other.
+fn pdf_operators(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for word in text.split_whitespace() {
+        let ps = match word {
+            "q" => "gsave",
+            "Q" => "grestore",
+            "w" => "setlinewidth",
+            "m" => "moveto",
+            "l" => "lineto",
+            "c" => "curveto",
+            // `v` and `y` are cubics with one shared end or control point,
+            // so they carry four operands, not six; `curveto` would read the
+            // stack wrong.  micro-gs has the two shapes as their own names.
+            "v" => "pdfvcurveto",
+            "y" => "pdfycurveto",
+            "h" => "closepath",
+            "S" => "stroke",
+            "s" => "closepath stroke",
+            "f" | "F" => "fill",
+            "f*" => "eofill",
+            // PDF paints a path with these two operators when it fills and
+            // strokes at once.  pgf's dvipdfmx driver writes `B` for every
+            // `\pgfusepath{fill,stroke}`; unmapped, micro-gs saw an unknown
+            // name and dropped the path, which is why a plain pgfpicture
+            // under `xetex` drew nothing.
+            "B" => "pdf_fillstroke",
+            "B*" => "pdf_eofillstroke",
+            "b" => "closepath pdf_fillstroke",
+            "b*" => "closepath pdf_eofillstroke",
+            "n" => "newpath",
+            "W" => "clip",
+            "W*" => "eoclip",
+            // Line cap, join and dash: `1 J 1 j` is what pgf sets before an
+            // arrow tip, and a mitred butt-capped tip is half a point
+            // shorter than the reference's round one.
+            "cm" => "pdf_concat",
+            "J" => "setlinecap",
+            "j" => "setlinejoin",
+            "d" => "setdash",
+            // PDF keeps fill and stroke colours apart; `rg` recolours the
+            // fill, `RG` the stroke (the ball in base-animations/001 is a
+            // light fill inside a darker outline).
+            "g" => "pdf_fillgray",
+            "G" => "pdf_strokegray",
+            "rg" => "pdf_fillrgb",
+            "RG" => "pdf_strokrgb",
+            "k" => "pdf_fillcmyk",
+            "K" => "pdf_strokecmyk",
+            other => other,
+        };
+        out.push_str(ps);
+        out.push(' ');
+    }
+    out
+}
+
+/// A value a `pdf:` special writes in its own PDF syntax.
+///
+/// dvipdfmx's resource commands carry whole dictionaries -- `pdf:put
+/// @resources << /Shading << /Sh << /ShadingType 2 ... >> >> >>` -- so the
+/// argument is read as PDF objects rather than as whitespace-separated
+/// words.  Only what the driver writes is modelled: numbers, names, arrays,
+/// dictionaries, booleans, strings and `@name` references.
+#[derive(Clone, PartialEq, Debug)]
+enum PdfValue {
+    /// A number.
+    Num(f64),
+    /// A `/name`.
+    Name(String),
+    /// A `(string)`.
+    Text(String),
+    /// `true` or `false`.
+    Bool(bool),
+    /// An `[array]`.
+    Array(Vec<PdfValue>),
+    /// A `<< /key value >>` dictionary, in the order written.
+    Dict(Vec<(String, PdfValue)>),
+    /// An `@name` reference to another object.
+    Ref(String),
+}
+
+impl PdfValue {
+    /// The entry a dictionary holds under `key`.
+    fn get(&self, key: &str) -> Option<&PdfValue> {
+        let PdfValue::Dict(entries) = self else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    /// The number a value is, if it is one.
+    fn num(&self) -> Option<f64> {
+        match self {
+            PdfValue::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// The numbers an array holds.
+    fn numbers(&self) -> Option<Vec<f64>> {
+        let PdfValue::Array(values) = self else {
+            return None;
+        };
+        values.iter().map(PdfValue::num).collect()
+    }
+}
+
+/// A reader for the PDF syntax a `pdf:` special's argument is written in.
+struct PdfSyntax<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> PdfSyntax<'a> {
+    /// A reader over `text`.
+    fn new(text: &'a str) -> PdfSyntax<'a> {
+        PdfSyntax {
+            text: text.as_bytes(),
+            at: 0,
+        }
+    }
+
+    /// The next value, or `None` when the text runs out or is malformed.
+    fn value(&mut self) -> Option<PdfValue> {
+        self.skip();
+        let next = *self.text.get(self.at)?;
+        match next {
+            b'<' if self.text.get(self.at + 1) == Some(&b'<') => self.dictionary(),
+            b'[' => self.array(),
+            b'/' => self.name().map(PdfValue::Name),
+            b'(' => self.string().map(PdfValue::Text),
+            b'@' => self.name().map(PdfValue::Ref),
+            b'-' | b'+' | b'.' | b'0'..=b'9' => self.number().map(PdfValue::Num),
+            _ => {
+                let word = self.word()?;
+                match word {
+                    "true" => Some(PdfValue::Bool(true)),
+                    "false" => Some(PdfValue::Bool(false)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// Skip whitespace and `%` comments.
+    fn skip(&mut self) {
+        while let Some(&byte) = self.text.get(self.at) {
+            match byte {
+                b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\0' => self.at += 1,
+                b'%' => {
+                    while let Some(&byte) = self.text.get(self.at) {
+                        self.at += 1;
+                        if byte == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// A `<< /key value ... >>` dictionary.
+    fn dictionary(&mut self) -> Option<PdfValue> {
+        self.at += 2;
+        let mut entries = Vec::new();
+        loop {
+            self.skip();
+            match *self.text.get(self.at)? {
+                b'>' => {
+                    if self.text.get(self.at + 1) != Some(&b'>') {
+                        return None;
+                    }
+                    self.at += 2;
+                    return Some(PdfValue::Dict(entries));
+                }
+                b'/' => {
+                    let key = self.name()?;
+                    let value = self.value()?;
+                    entries.push((key, value));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// An `[value ...]` array.
+    fn array(&mut self) -> Option<PdfValue> {
+        self.at += 1;
+        let mut values = Vec::new();
+        loop {
+            self.skip();
+            if *self.text.get(self.at)? == b']' {
+                self.at += 1;
+                return Some(PdfValue::Array(values));
+            }
+            values.push(self.value()?);
+        }
+    }
+
+    /// A `/name` or `@name`, without its sigil.
+    fn name(&mut self) -> Option<String> {
+        self.at += 1;
+        let start = self.at;
+        while let Some(&byte) = self.text.get(self.at) {
+            if is_delimiter(byte) {
+                break;
+            }
+            self.at += 1;
+        }
+        if self.at == start {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&self.text[start..self.at]).into_owned())
+    }
+
+    /// A `(string)`, with nested parentheses.
+    fn string(&mut self) -> Option<String> {
+        self.at += 1;
+        let start = self.at;
+        let mut depth = 1usize;
+        while let Some(&byte) = self.text.get(self.at) {
+            self.at += 1;
+            match byte {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = self.at - 1;
+                        return Some(String::from_utf8_lossy(&self.text[start..end]).into_owned());
+                    }
+                }
+                b'\\' => self.at += 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// A number, with an optional sign and fraction.
+    fn number(&mut self) -> Option<f64> {
+        let start = self.at;
+        if matches!(self.text.get(self.at), Some(b'-' | b'+')) {
+            self.at += 1;
+        }
+        while let Some(&byte) = self.text.get(self.at) {
+            if byte.is_ascii_digit() || byte == b'.' {
+                self.at += 1;
+            } else {
+                break;
+            }
+        }
+        std::str::from_utf8(&self.text[start..self.at])
+            .ok()?
+            .parse()
+            .ok()
+    }
+
+    /// A bare word.
+    fn word(&mut self) -> Option<&'a str> {
+        let start = self.at;
+        while let Some(&byte) = self.text.get(self.at) {
+            if is_delimiter(byte) {
+                break;
+            }
+            self.at += 1;
+        }
+        if self.at == start {
+            return None;
+        }
+        std::str::from_utf8(&self.text[start..self.at]).ok()
+    }
+}
+
+/// The first PDF value in `text`, if it starts with one.
+fn pdf_value(text: &str) -> Option<PdfValue> {
+    PdfSyntax::new(text).value()
+}
+
+/// Whether a byte ends a PDF name or number.
+fn is_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\0' | b'/' | b'[' | b']' | b'<' | b'>'
+            | b'(' | b')' | b'%' | b'{' | b'}'
+    )
+}
+
+/// One length of big points, in scaled points.
+fn sp_of(bp: f64) -> Scaled {
+    (bp * micro_gs::SP_PER_BP).round() as Scaled
+}
+
+/// The shading a `/ShadingType 2` or `/ShadingType 3` dictionary describes.
+///
+/// The coordinates are in the form's own space, y up from the box's lower
+/// left corner, and the scene draws y down from the box's upper left, so
+/// `height` is what turns one into the other.  A `/ShadingType 1` (a
+/// function of two variables, with a `/Matrix` and a type 4 function) is a
+/// sampling no gradient can express and is left alone.
+fn pdf_shading(dict: &PdfValue, height: Scaled) -> Option<Shading> {
+    let kind = dict.get("ShadingType")?.num()? as i32;
+    let coords = dict.get("Coords")?.numbers()?;
+    let stops = pdf_stops(dict.get("Function")?)?;
+    let point = |x: f64, y: f64| Point {
+        x: sp_of(x),
+        y: height.saturating_sub(sp_of(y)),
+    };
+    match kind {
+        2 if coords.len() == 4 => Some(Shading::Linear {
+            from: point(coords[0], coords[1]),
+            to: point(coords[2], coords[3]),
+            stops,
+        }),
+        3 if coords.len() == 6 => Some(Shading::Radial {
+            from: point(coords[0], coords[1]),
+            from_radius: sp_of(coords[2]),
+            to: point(coords[3], coords[4]),
+            to_radius: sp_of(coords[5]),
+            affine: None,
+            stops,
+        }),
+        _ => None,
+    }
+}
+
+/// The pattern a PDF `scn` selects: `cs <tint> /P scn`.  The tint is the
+/// numbers before the name; the name is the last `/`-token.
+fn pattern_selection(argument: &str) -> Option<(String, Option<micro_gs::Colour>)> {
+    let words: Vec<&str> = argument.split_whitespace().collect();
+    if words.last().copied() != Some("scn") {
+        return None;
+    }
+    let at = words.iter().rposition(|word| word.starts_with('/'))?;
+    let name = words[at].strip_prefix('/')?.to_string();
+    let numbers: Vec<f64> = words[..at]
+        .iter()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let tint = match numbers.as_slice() {
+        [r, g, b] => Some(micro_gs::Colour::Rgb(
+            channel(*r),
+            channel(*g),
+            channel(*b),
+        )),
+        [g] => Some(micro_gs::Colour::Gray(channel(*g))),
+        _ => None,
+    };
+    Some((name, tint))
+}
+
+/// The fill and stroke colour a `pdf:bcolor` names.
+///
+/// dvipdfmx takes the colour as an array -- one number is gray, three are
+/// RGB, four are CMYK -- and a `fill` or `stroke` word may name one of the
+/// pair alone.  Without a word, one array sets both and two set the fill
+/// and then the stroke.
+fn pdf_colour_pair(text: &str) -> Option<(Option<micro_gs::Colour>, Option<micro_gs::Colour>)> {
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let colour = |values: &[f64]| -> Option<micro_gs::Colour> {
+        match values {
+            [g] => Some(micro_gs::Colour::Gray(channel(*g))),
+            [r, g, b] => Some(micro_gs::Colour::Rgb(
+                channel(*r),
+                channel(*g),
+                channel(*b),
+            )),
+            [c, m, y, k] => Some(micro_gs::Colour::Rgb(
+                (255.0 * (1.0 - c) * (1.0 - k)).round() as u8,
+                (255.0 * (1.0 - m) * (1.0 - k)).round() as u8,
+                (255.0 * (1.0 - y) * (1.0 - k)).round() as u8,
+            )),
+            _ => None,
+        }
+    };
+    let mut groups: Vec<(Option<bool>, micro_gs::Colour)> = Vec::new();
+    let mut target: Option<bool> = None;
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        let c = rest.chars().next()?;
+        if c.is_whitespace() {
+            at += c.len_utf8();
+        } else if c == '[' {
+            let end = rest.find(']')?;
+            let values: Vec<f64> = rest[1..end]
+                .split_whitespace()
+                .filter_map(|word| word.parse().ok())
+                .collect();
+            groups.push((target.take(), colour(&values)?));
+            at += end + 1;
+        } else {
+            let end = rest
+                .find(char::is_whitespace)
+                .unwrap_or(rest.len());
+            match &rest[..end] {
+                "fill" => target = Some(true),
+                "stroke" => target = Some(false),
+                // A colour-space name (`/DeviceRGB`), which the numbers
+                // that follow already speak for.
+                _ => {}
+            }
+            at += end;
+        }
+    }
+    match groups.as_slice() {
+        [] => None,
+        [(None, colour)] => Some((Some(*colour), Some(*colour))),
+        [(Some(true), colour)] => Some((Some(*colour), None)),
+        [(Some(false), colour)] => Some((None, Some(*colour))),
+        [(None, fill), (None, stroke)] => Some((Some(*fill), Some(*stroke))),
+        [(Some(true), fill), (Some(false), stroke)] => Some((Some(*fill), Some(*stroke))),
+        [(Some(false), stroke), (Some(true), fill)] => Some((Some(*fill), Some(*stroke))),
+        _ => None,
+    }
+}
+
+/// The paint a `pdf:put` names: a gradient the SVG writer can say, or a
+/// functional shading sampled into a bitmap.
+fn pdf_paint(dict: &PdfValue, height: Scaled, streams: &[(String, PdfStream)]) -> Option<PdfPaint> {
+    if let Some(shading) = pdf_shading(dict, height) {
+        return Some(PdfPaint::Shading(shading));
+    }
+    pdf_function_image(dict, height, streams)
+}
+
+/// A `/ShadingType 1` shading: a PostScript calculator function
+/// (`/FunctionType 4`) over a box.  dvipdfmx writes a functional shading
+/// this way, with the program in a `pdf:stream` the dictionary names, so the
+/// samples are computed here and painted as a bitmap.
+fn pdf_function_image(
+    dict: &PdfValue,
+    height: Scaled,
+    streams: &[(String, PdfStream)],
+) -> Option<PdfPaint> {
+    if dict.get("ShadingType")?.num()? as i32 != 1 {
+        return None;
+    }
+    let domain = dict.get("Domain")?.numbers()?;
+    if domain.len() != 4 {
+        return None;
+    }
+    let (x0, x1, y0, y1) = (domain[0], domain[1], domain[2], domain[3]);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let matrix = match dict.get("Matrix").and_then(PdfValue::numbers) {
+        Some(m) if m.len() == 6 => [m[0], m[1], m[2], m[3], m[4], m[5]],
+        _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let PdfValue::Ref(name) = dict.get("Function")? else {
+        return None;
+    };
+    let (_, stream) = streams.iter().find(|(named, _)| named == name)?;
+    if stream.dict.as_ref()?.get("FunctionType")?.num()? as i32 != 4 {
+        return None;
+    }
+    let program = stream.data.as_str();
+    // pgf samples a functional shading once per big point, which is what a
+    // printed page shows; the cap keeps a runaway box from taking the page
+    // down with it.
+    let nx = (f64::ceil(x1 - x0) as usize).clamp(1, 256);
+    let ny = (f64::ceil(y1 - y0) as usize).clamp(1, 256);
+    let mut gs = micro_gs::Interpreter::new();
+    let mut pixels = Vec::with_capacity(nx * ny * 3);
+    for row in 0..ny {
+        let y = y1 - (row as f64 + 0.5) * (y1 - y0) / ny as f64;
+        for col in 0..nx {
+            let x = x0 + (col as f64 + 0.5) * (x1 - x0) / nx as f64;
+            let out = gs.call_function(program, &[x, y])?;
+            let rgb = match out.as_slice() {
+                [r, g, b] => [channel(*r), channel(*g), channel(*b)],
+                [g] => [channel(*g); 3],
+                _ => return None,
+            };
+            pixels.extend_from_slice(&rgb);
+        }
+    }
+    let data = micro_gs::png::rgb(nx as u32, ny as u32, &pixels);
+    // The domain's corners in the form's own space: x to the right, y down
+    // from the box's top, the same flip `pdf_shading` makes.
+    let place = |x: f64, y: f64| {
+        let px = matrix[0] * x + matrix[2] * y + matrix[4];
+        let py = matrix[1] * x + matrix[3] * y + matrix[5];
+        Point {
+            x: sp_of(px),
+            y: height.saturating_sub(sp_of(py)),
+        }
+    };
+    let origin = place(x0, y1);
+    let right = place(x1, y1);
+    let down = place(x0, y0);
+    Some(PdfPaint::Image {
+        origin,
+        u: Point {
+            x: right.x - origin.x,
+            y: right.y - origin.y,
+        },
+        v: Point {
+            x: down.x - origin.x,
+            y: down.y - origin.y,
+        },
+        data: data.into(),
+        mime: "image/png",
+    })
+}
+
+/// The colour stops a PDF function describes, as fractions of the way along.
+///
+/// pgf uses two of them: a `/FunctionType 2` exponential, which is one run
+/// from `/C0` to `/C1`, and a `/FunctionType 3` stitching of several of
+/// them, which is how a shading with more than two stops is written.  The
+/// `/Encode` array only re-parameterises the parts and every one pgf writes
+/// is `[0 1]`, so a part runs over its whole slice of the domain.
+fn pdf_stops(function: &PdfValue) -> Option<Vec<(f64, Colour)>> {
+    match function.get("FunctionType")?.num()? as i32 {
+        2 => Some(vec![
+            (0.0, pdf_colour(function, "C0")?),
+            (1.0, pdf_colour(function, "C1")?),
+        ]),
+        3 => {
+            let PdfValue::Array(parts) = function.get("Functions")? else {
+                return None;
+            };
+            let bounds = function
+                .get("Bounds")
+                .and_then(PdfValue::numbers)
+                .unwrap_or_default();
+            let domain = function
+                .get("Domain")
+                .and_then(PdfValue::numbers)
+                .unwrap_or_else(|| vec![0.0, 1.0]);
+            let (low, high) = (*domain.first()?, *domain.get(1)?);
+            let span = if high > low { high - low } else { 1.0 };
+            let mut stops = Vec::new();
+            let mut at = low;
+            for (index, part) in parts.iter().enumerate() {
+                let end = bounds.get(index).copied().unwrap_or(high);
+                let pair = pdf_stops(part)?;
+                stops.push(((at - low) / span, pair.first()?.1));
+                stops.push(((end - low) / span, pair.last()?.1));
+                at = end;
+            }
+            Some(stops)
+        }
+        _ => None,
+    }
+}
+
+/// A colour a function's `/C0` or `/C1` names.
+fn pdf_colour(function: &PdfValue, key: &str) -> Option<Colour> {
+    match function.get(key)?.numbers()?.as_slice() {
+        [r, g, b] => Some(Colour::Rgb(channel(*r), channel(*g), channel(*b))),
+        [g] => Some(Colour::Gray(channel(*g))),
+        _ => None,
+    }
+}
+
+/// A colour component, 0 to 1, as a byte.
+fn channel(v: f64) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// A form a `pdf:` driver defines: a box, the resources that name its
+/// paint, and the content that fills it.
+///
+/// dvipdfmx defines every shading, transparency group and soft mask this
+/// way: `pdf:bxobj @name width <w> height <h>`, the content, and
+/// `pdf:exobj`.  The form is placed later, and only when a `pdf:uxobj`
+/// names it -- an object that only a resource dictionary refers to (a
+/// soft mask's `/SMask`, say) is never drawn on the page.
+/// A stream a `pdf:stream` special defined: a function program and its
+/// dictionary.  dvipdfmx writes a functional shading's calculator function
+/// this way and the shading dictionary names it with `@name`.
+#[derive(Clone, Debug)]
+struct PdfStream {
+    data: String,
+    dict: Option<PdfValue>,
+}
+
+/// What a `pdf:put` named for `sh`: a gradient the scene can write, or a
+/// bitmap a functional shading was sampled into.
+#[derive(Clone, Debug)]
+enum PdfPaint {
+    Shading(Shading),
+    Image {
+        origin: Point,
+        u: Point,
+        v: Point,
+        data: std::sync::Arc<[u8]>,
+        mime: &'static str,
+    },
+}
+
+struct PdfForm {
+    /// The object name, without the `@` the driver writes it with.
+    name: Vec<u8>,
+    /// The box's width.
+    width: Scaled,
+    /// The box's height.
+    height: Scaled,
+    /// What the form paints, in its own space: the origin at the box's
+    /// upper left corner, x to the right and y down, which is the scene's
+    /// own convention and so needs no flip in the writer.
+    ops: Vec<Op>,
+    /// The paints `pdf:put @resources` named, in the same space.
+    shadings: Vec<(String, PdfPaint)>,
+    /// The graphics states `pdf:put @resources` named: their alpha.
+    gstates: Vec<(String, f64)>,
+    /// The alpha a `/GSn gs` selected while the form was defined, if any;
+    /// the form is composited at it when it is placed.
+    alpha: Option<f64>,
+    /// Whether the content is written in the box's space.
+    ///
+    /// A shading is a paint of the box and is recorded that way.  The
+    /// content of a transparency group is page content the interpreter
+    /// drew -- glyphs, rules, paths -- and it is already in page
+    /// coordinates, so placing it must not move it again.
+    boxed: bool,
+}
+
+impl PdfForm {
+    /// A form just opened, with an empty box.
+    fn new(name: &str) -> PdfForm {
+        PdfForm {
+            name: name.as_bytes().to_vec(),
+            width: 0,
+            height: 0,
+            ops: Vec::new(),
+            shadings: Vec::new(),
+            gstates: Vec::new(),
+            alpha: None,
+            boxed: false,
+        }
+    }
+}
+
+/// Whether a special is dvips's own `PSfile=` inclusion.
+///
+/// dvips spells it with a capital P at the start of the special, and the
+/// value follows as `PSfile="name.eps"` with the box and size beside it.
+fn file_special(text: &[u8]) -> bool {
+    let head: Vec<u8> = text.iter().take(7).map(u8::to_ascii_lowercase).collect();
+    head == b"psfile="
+}
 /// Split dvips's `llx=72` parameters off a `ps:` special's program.
 ///
 /// dvips reads the key/value pairs out of the special's text and hands the
@@ -909,18 +1756,24 @@ impl micro_gs::Sink for PathSink<'_> {
 /// are taken (`hsize=10cm` is dvips's unit syntax and is left alone), and a
 /// `psfile=` the engine cannot read stays in the program, where it is
 /// recorded as a name nothing answered.
-fn special_parameters(text: &str) -> (Vec<(&str, f64)>, String) {
+fn special_parameters<'a>(text: &'a str) -> (Vec<(&'a str, f64)>, Vec<(&'a str, &'a str)>, String) {
     const NAMES: [&str; 14] = [
         "llx", "lly", "urx", "ury", "hsize", "vsize", "hoffset", "voffset", "hscale", "vscale",
         "angle", "clip", "rwi", "rhi",
     ];
     let mut params = Vec::new();
+    let mut files = Vec::new();
     let mut program = String::new();
     for token in text.split_whitespace() {
         let mut taken = false;
         if let Some((name, value)) = token.split_once('=') {
             let key = name.to_ascii_lowercase();
-            if NAMES.contains(&key.as_str()) {
+            if key == "psfile" || key == "epsfile" {
+                // The name dvips passes to the prologue, quotes and all; the
+                // engine reads the pixels out of it when it can.
+                files.push((name, value.trim_matches('"')));
+                taken = true;
+            } else if NAMES.contains(&key.as_str()) {
                 if let Ok(number) = value.parse::<f64>() {
                     params.push((name, number));
                     taken = true;
@@ -934,7 +1787,7 @@ fn special_parameters(text: &str) -> (Vec<(&str, f64)>, String) {
             program.push_str(token);
         }
     }
-    (params, program)
+    (params, files, program)
 }
 
 /// A drawing op the fading's box left, read in the form's own space.
@@ -954,13 +1807,14 @@ fn in_form(op: Op, dx: i32, dy: i32) -> Op {
             font,
             width,
             glyphs,
+            text,
             matrix,
             colour,
             opacity,
             span,
         } => {
             let (x, y) = match matrix {
-                Some(m) => (x, y),
+                Some(_) => (x, y),
                 None => (x.saturating_sub(dx), y.saturating_sub(dy)),
             };
             Op::Text {
@@ -969,6 +1823,7 @@ fn in_form(op: Op, dx: i32, dy: i32) -> Op {
                 font,
                 width,
                 glyphs,
+                text,
                 matrix: matrix.map(moved),
                 colour,
                 opacity,
@@ -1004,6 +1859,76 @@ fn in_form(op: Op, dx: i32, dy: i32) -> Op {
     }
 }
 
+/// The box a path covers: left, top, right, bottom.
+fn path_bounds(start: &Point, segments: &[Segment]) -> (Scaled, Scaled, Scaled, Scaled) {
+    let (mut left, mut top, mut right, mut bottom) = (start.x, start.y, start.x, start.y);
+    let mut bump = |p: Point| {
+        left = left.min(p.x);
+        top = top.min(p.y);
+        right = right.max(p.x);
+        bottom = bottom.max(p.y);
+    };
+    for segment in segments {
+        match segment {
+            Segment::Move(p) | Segment::Line(p) => bump(*p),
+            Segment::Cubic { control1, control2, to } => {
+                bump(*control1);
+                bump(*control2);
+                bump(*to);
+            }
+            Segment::Close => {}
+        }
+    }
+    (left, top, right, bottom)
+}
+
+/// The box a mask's shapes cover once its matrix places them, in page scaled
+/// points.  A shape's curves are bounded by their control points, which is
+/// what a fade's ramp needs: the ramp is a line or a circle, not a curve.
+fn mask_bounds(shapes: &[MaskShape], matrix: [f64; 6]) -> (Scaled, Scaled, Scaled, Scaled) {
+    let [a, b, c, d, e, f] = matrix;
+    let at = |p: Point| Point {
+        x: ((a * f64::from(p.x) / micro_gs::SP_PER_BP
+            + c * f64::from(p.y) / micro_gs::SP_PER_BP
+            + e)
+            * micro_gs::SP_PER_BP)
+            .round() as Scaled,
+        y: ((b * f64::from(p.x) / micro_gs::SP_PER_BP
+            + d * f64::from(p.y) / micro_gs::SP_PER_BP
+            + f)
+            * micro_gs::SP_PER_BP)
+            .round() as Scaled,
+    };
+    let (mut left, mut top, mut right, mut bottom) = (Scaled::MAX, Scaled::MAX, Scaled::MIN, Scaled::MIN);
+    let mut bump = |p: Point| {
+        let p = at(p);
+        left = left.min(p.x);
+        top = top.min(p.y);
+        right = right.max(p.x);
+        bottom = bottom.max(p.y);
+    };
+    for shape in shapes {
+        bump(shape.start);
+        for segment in &shape.segments {
+            match segment {
+                Segment::Move(p) | Segment::Line(p) => bump(*p),
+                Segment::Cubic { control1, control2, to } => {
+                    bump(*control1);
+                    bump(*control2);
+                    bump(*to);
+                }
+                Segment::Close => {}
+            }
+        }
+    }
+    (left, top, right, bottom)
+}
+
+/// The middle of a span.
+fn middle(near: Scaled, far: Scaled) -> Scaled {
+    near / 2 + far / 2
+}
+
 /// One path of a transparency mask.
 fn mask_shape(path: &micro_gs::Path) -> MaskShape {
     MaskShape {
@@ -1034,6 +1959,7 @@ fn tiling_of(tiling: &micro_gs::Tiling) -> Tiling {
             point(tiling.bbox[2], tiling.bbox[3]),
         ],
         matrix: tiling.matrix,
+        pdf_space: tiling.pdf_space,
         xstep: (tiling.xstep * micro_gs::SP_PER_BP).round() as Scaled,
         ystep: (tiling.ystep * micro_gs::SP_PER_BP).round() as Scaled,
         tile: tiling
@@ -1079,12 +2005,14 @@ fn shading_of(shading: &micro_gs::Shading) -> Shading {
             from_radius,
             to,
             to_radius,
+            affine,
             stops: at,
         } => Shading::Radial {
             from: Point { x: from.x, y: from.y },
             from_radius: *from_radius as Scaled,
             to: Point { x: to.x, y: to.y },
             to_radius: *to_radius as Scaled,
+            affine: *affine,
             stops: stops(at),
         },
     }
@@ -1124,6 +2052,8 @@ fn segment(s: &micro_gs::Segment) -> Segment {
 struct Walk<'a> {
     scene: &'a mut Scene,
     sources: &'a [Font],
+    /// The code space of each source font, by the same index as `sources`.
+    spaces: &'a [CodeSpace],
     run: Option<Run>,
     /// pgf's `ps:` programs, which draw the figures the box list only
     /// reserves room for.
@@ -1136,6 +2066,21 @@ struct Walk<'a> {
     /// dvips takes everything between the `/BP` and `/EP` pdfmarks as the
     /// form, so those ops are the mask's, not the page's.
     form_ops: Vec<Op>,
+    /// The `pdf:` form being defined, if one is open.
+    pdf_form: Option<PdfForm>,
+    /// The `pdf:` forms the page has defined, by object name.
+    pdf_forms: Vec<PdfForm>,
+    /// The paints a `pdf:put @resources` named outside a form.
+    pdf_shadings: Vec<(String, PdfPaint)>,
+    /// The function streams the page has defined, by object name.
+    pdf_streams: Vec<(String, PdfStream)>,
+    /// The graphics states a page-level `pdf:put` named: their alpha.
+    pdf_gstates: Vec<(String, f64)>,
+    /// The tiling patterns `pdf:put @pgfpatterns` named, and the object
+    /// that holds each.
+    pdf_patterns: Vec<(String, String)>,
+    /// The alpha a page-level `/GSn gs` selected.
+    pdf_alpha: f64,
 }
 
 impl Walk<'_> {
@@ -1149,7 +2094,8 @@ impl Walk<'_> {
             self.scene.ids.resize(at + 1, None);
         }
         let font = self.sources.get(at).cloned().unwrap_or_default();
-        let found = self.scene.add_font(font);
+        let space = self.spaces.get(at).copied().unwrap_or_default();
+        let found = self.scene.add_font_in(font, space);
         self.scene.ids[at] = Some(found);
         found
     }
@@ -1173,6 +2119,56 @@ impl Walk<'_> {
             self.flush();
         }
         self.stack_glyph(font, code, advance, local.x, local.y, Some(matrix));
+    }
+
+    /// A shaped run: every glyph where the shaper put it, with the characters
+    /// as written.
+    ///
+    /// Inside a picture the run is placed glyph by glyph, because a
+    /// transformation is applied to each one; outside it, the word is one
+    /// `Text` op whose glyphs carry their own offsets.
+    fn native_word(&mut self, word: &prelum_box::Word, font: FontId, x: Scaled, y: Scaled) {
+        if self.gs.in_picture() {
+            let mut at = x;
+            for glyph in &word.glyphs {
+                self.text_at(
+                    font,
+                    u32::from(glyph.glyph),
+                    glyph.advance,
+                    at.saturating_add(glyph.x_offset),
+                    y.saturating_sub(glyph.y_offset),
+                );
+                at = at.saturating_add(glyph.advance);
+            }
+            return;
+        }
+        self.flush();
+        if word.glyphs.is_empty() {
+            return;
+        }
+        let (program_colour, opacity) = self.gs.current_paint();
+        let mut run = Run {
+            x,
+            y,
+            font,
+            width: 0,
+            glyphs: Vec::with_capacity(word.glyphs.len()),
+            text: Some(word.chars.clone()),
+            matrix: None,
+            colour: paint_of(program_colour),
+            opacity,
+        };
+        for glyph in &word.glyphs {
+            run.glyphs.push(PlacedGlyph {
+                code: u32::from(glyph.glyph),
+                advance: glyph.advance,
+                x_offset: glyph.x_offset,
+                y_offset: glyph.y_offset,
+            });
+            run.width += i64::from(glyph.advance);
+        }
+        self.run = Some(run);
+        self.flush();
     }
 
     /// A glyph at the cursor, extending the run when it continues.
@@ -1208,7 +2204,11 @@ impl Walk<'_> {
         );
         if continues {
             if let Some(run) = &mut self.run {
-                run.glyphs.push(PlacedGlyph { code, advance });
+                run.glyphs.push(PlacedGlyph {
+                    code,
+                    advance,
+                    ..PlacedGlyph::default()
+                });
                 run.width += i64::from(advance);
             }
         } else {
@@ -1218,7 +2218,12 @@ impl Walk<'_> {
                 y,
                 font,
                 width: i64::from(advance),
-                glyphs: vec![PlacedGlyph { code, advance }],
+                glyphs: vec![PlacedGlyph {
+                    code,
+                    advance,
+                    ..PlacedGlyph::default()
+                }],
+                text: None,
                 matrix,
                 colour,
                 opacity,
@@ -1253,6 +2258,7 @@ impl Walk<'_> {
             font: run.font,
             width: prelum_box::clamp(run.width),
             glyphs: run.glyphs,
+            text: run.text,
             matrix: run.matrix,
             colour: run.colour,
             opacity: run.opacity,
@@ -1455,13 +2461,492 @@ impl Walk<'_> {
         );
     }
 
-    /// A horizontal list: the cursor moves right, the baseline stays put.
-    /// A `ps:` special: a fragment of pgf's PostScript program.
+    /// A dvipdfmx `pdf:` special (`pgfsys-dvipdfmx.def`).
     ///
-    /// `ps:` and `ps::` carry the same program; the second colon only asks
-    /// the driver to write it at once, and the scene has no deferred output.
-    /// The special sits at the page point the walk has reached, which is
-    /// where `pgfo` puts the picture's origin.
+    /// The family has two kinds of command.  `bxobj`/`exobj`/`uxobj` and
+    /// `put` define and place a form -- a box, the resources that name its
+    /// paint, and its content -- which is how the driver draws a shading, a
+    /// transparency group or a soft mask.  The rest (`obj`, `image`,
+    /// `annot`, `bcontent`) name things no geometry depends on.
+    ///
+    /// `pdf:code` carries PDF operators.  The path and colour operators are
+    /// PostScript's with shorter names, so the text is renamed and fed to
+    /// the interpreter; `sh` is answered here, because it names a shading
+    /// resource instead of carrying one.
+    fn pdf_special(&mut self, rest: &[u8], x: Scaled, y: Scaled) {
+        let Ok(text) = std::str::from_utf8(rest) else {
+            return;
+        };
+        let (command, argument) = match text.split_once(' ') {
+            Some((command, argument)) => (command, argument),
+            None => (text, ""),
+        };
+        match command {
+            // A form is a box, the resources that name its paint, and its
+            // content; it draws only where a `uxobj` names it.
+            "bxobj" => return self.pdf_begin_form(argument),
+            "exobj" => return self.pdf_end_form(),
+            "uxobj" => return self.pdf_place(argument, x, y),
+            "put" => return self.pdf_put(argument),
+            "stream" => return self.pdf_stream(argument),
+            // `pdf:bcontent` opens a content block at the DVI cursor: the
+            // path operators that follow are relative to it, exactly as
+            // dvipdfmx reads them.  Without the move every `pdf:code` path
+            // was drawn at the page's origin.
+            "bcontent" => {
+                self.gs.begin_content(micro_gs::Point { x, y });
+                return;
+            }
+            "econtent" => {
+                self.gs.end_content();
+                return;
+            }
+            "btrans" => {
+                if let Some(argument) = argument.strip_prefix("matrix ") {
+                    let m: Vec<f64> = argument
+                        .split_whitespace()
+                        .filter_map(|word| word.parse().ok())
+                        .collect();
+                    if let [a, b, c, d, e, f] = m[..] {
+                        self.gs.begin_transform([a, b, c, d, e, f]);
+                    }
+                }
+                return;
+            }
+            "etrans" => {
+                self.gs.end_transform();
+                return;
+            }
+            // The driver's own colour stack.  pgf wraps a synced box in
+            // `bcolor [1]`/`bcolor [0]` to force the colour to change, so
+            // that xdvipdfmx's colour optimiser does not drop the box's
+            // first colour operator -- and the box's paint inside that
+            // pair uses the colour the pair selected.
+            "bcolor" | "bc" | "begincolor" => {
+                if let Some((fill, stroke)) = pdf_colour_pair(argument) {
+                    self.gs.push_colour(fill, stroke);
+                }
+                return;
+            }
+            "ecolor" | "ec" | "endcolor" => {
+                self.gs.pop_colour();
+                return;
+            }
+            "code" => {}
+            // `bcontent`/`econtent` bracket page content and change nothing;
+            // `obj`, `image`, `annot` and the rest name things no geometry
+            // depends on, so they are recorded as nothing.
+            _ => return,
+        }
+        // `/GSn gs` selects a graphics state: its alpha is what the form
+        // (or the page) is painted with.  Anything else is content.
+        if command == "code" {
+            if let Some(alpha) = self.pdf_alpha_of(argument) {
+                match &mut self.pdf_form {
+                    Some(form) => form.alpha = Some(alpha),
+                    None => {
+                        self.pdf_alpha = alpha;
+                        self.gs.set_alpha(alpha, alpha);
+                    }
+                }
+                return;
+            }
+        }
+        // `<cs> cs <tint> /P scn`: select a tiling pattern.  The tile is the
+        // pattern object's stream (a `pdf:stream` the put named), in
+        // pattern space.
+        if command == "code" {
+            if let Some((name, tint)) = pattern_selection(argument) {
+                let object = self
+                    .pdf_patterns
+                    .iter()
+                    .find(|(named, _)| *named == name)
+                    .map(|(_, object)| object.clone());
+                if let Some(object) = object {
+                    let found = self
+                        .pdf_streams
+                        .iter()
+                        .find(|(named, _)| *named == object)
+                        .map(|(_, stream)| (stream.data.clone(), stream.dict.clone()));
+                    if let Some((program, Some(dict))) = found {
+                        let bbox = dict.get("BBox").and_then(PdfValue::numbers);
+                        let xstep = dict.get("XStep").and_then(PdfValue::num);
+                        let ystep = dict.get("YStep").and_then(PdfValue::num);
+                        let matrix = dict
+                            .get("Matrix")
+                            .and_then(PdfValue::numbers)
+                            .and_then(|v| <[f64; 6]>::try_from(v.as_slice()).ok())
+                            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                        if let (Some(bbox), Some(xstep), Some(ystep)) = (bbox, xstep, ystep) {
+                            if let Ok(bbox) = <[f64; 4]>::try_from(bbox.as_slice()) {
+                                let translated = pdf_operators(&program);
+                                if let Some(tiling) =
+                                    self.gs.pdf_tiling(&translated, bbox, xstep, ystep, matrix, tint)
+                                {
+                                    self.gs.set_tiling(tiling);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `sh` names the shading a `pdf:put` installed rather than handing
+        // its dictionary over, so it is answered here and not by the
+        // interpreter, whose `shfill` takes the dictionary itself.
+        if self.pdf_shade(argument) {
+            return;
+        }
+        let program = pdf_operators(argument);
+        let Walk {
+            gs,
+            scene,
+            masks,
+            form_ops,
+            pdf_form,
+            ..
+        } = self;
+        let page = Point {
+            x: gs.page().x,
+            y: gs.page().y,
+        };
+        // Content drawn while a form is open belongs to that form, as PDF
+        // defines it.  Leaking it to the page left every `pdf:bxobj` whose
+        // content was raw `pdf:code` empty -- transparency groups, and the
+        // paint they exist to composite, ended up loose on the page.
+        let ops: &mut Vec<Op> = match pdf_form {
+            Some(form) => {
+                form.boxed = true;
+                &mut form.ops
+            }
+            None => &mut scene.ops,
+        };
+        let mut sink = PathSink {
+            ops,
+            masks,
+            form_ops,
+            page,
+        };
+        let at = micro_gs::Point { x, y };
+        gs.feed(&program, at, &mut sink);
+    }
+
+    /// Record a `pdf:` drawing op in the form being defined, or on the page.
+    ///
+    /// What a form holds is written in the box's space, which is what makes
+    /// it a form: it can be placed anywhere.
+    fn pdf_emit(&mut self, op: Op) {
+        match &mut self.pdf_form {
+            Some(form) => {
+                form.boxed = true;
+                form.ops.push(op);
+            }
+            None => self.scene.ops.push(op),
+        }
+    }
+
+    /// `pdf:bxobj @name width <w> height <h>`: open a form.
+    ///
+    /// The box is what the driver clips the form's content to.  pgf writes
+    /// it as `width <w>pt height <h>pt depth <d>pt` for a shading, and as
+    /// `bbox <x0> <y0> <x1> <y1>` in big points for a transparency group.
+    fn pdf_begin_form(&mut self, argument: &str) {
+        let words: Vec<&str> = argument.split_whitespace().collect();
+        let Some(name) = words.first().and_then(|word| word.strip_prefix('@')) else {
+            return;
+        };
+        let mut form = PdfForm::new(name);
+        let mut at = 1;
+        while at < words.len() {
+            let keyword = words[at];
+            at += 1;
+            match keyword {
+                "width" | "height" => {
+                    let size = words.get(at).and_then(|word| parse_pt(word)).unwrap_or(0);
+                    at += 1;
+                    if keyword == "width" {
+                        form.width = size;
+                    } else {
+                        form.height = size;
+                    }
+                }
+                // A form's depth is the part of its box below the origin,
+                // and pgf writes zero for every one it makes.
+                "depth" => at += 1,
+                "bbox" => {
+                    let corners: Vec<f64> = words
+                        .get(at..at + 4)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|word| word.parse().ok())
+                        .collect();
+                    at += 4;
+                    if let [x0, y0, x1, y1] = corners[..] {
+                        form.width = sp_of(x1 - x0);
+                        form.height = sp_of(y1 - y0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.pdf_form = Some(form);
+    }
+
+    /// `pdf:exobj`: close the form being defined.
+    fn pdf_end_form(&mut self) {
+        if let Some(form) = self.pdf_form.take() {
+            if !form.ops.is_empty() {
+                self.pdf_forms.push(form);
+            }
+        }
+    }
+
+    /// `pdf:uxobj @name`: draw a form at the cursor.
+    ///
+    /// The driver puts the form's lower left corner at the current point,
+    /// so a box written in its own space lands with its top edge `height`
+    /// above the cursor.
+    fn pdf_place(&mut self, argument: &str, x: Scaled, y: Scaled) {
+        let name = argument.trim().trim_start_matches('@');
+        let Some((height, boxed, alpha, ops)) = self
+            .pdf_forms
+            .iter()
+            .rev()
+            .find(|form| form.name == name.as_bytes())
+            .map(|form| (form.height, form.boxed, form.alpha, form.ops.clone()))
+        else {
+            return;
+        };
+        // A boxed form is placed at the cursor, through whatever content
+        // transform is in force; page content the interpreter drew where it
+        // belongs needs no matrix at all.
+        let matrix = if boxed {
+            self.gs.form_placement(
+                micro_gs::Point { x, y },
+                f64::from(height) / micro_gs::SP_PER_BP,
+            )
+        } else {
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        };
+        // An `ExtGState` selected inside the form is the form's alpha: a
+        // transparency group composites at it when it is placed.
+        self.pdf_emit(Op::Group {
+            opacity: alpha.unwrap_or(1.0),
+            matrix,
+            span: SourceSpan::SYNTHETIC,
+        });
+        for op in ops {
+            self.pdf_emit(op);
+        }
+        self.pdf_emit(Op::EndGroup {
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    /// `pdf:put @resources << /Shading << /Sh <<...>> >> >>`: name the
+    /// shadings the form's drawing will paint.
+    ///
+    /// Only `/Shading` changes what is drawn; a colour space or a graphics
+    /// state says how a paint is composed, and the format has no image of
+    /// one.
+    fn pdf_put(&mut self, argument: &str) {
+        let mut words = argument.splitn(2, char::is_whitespace);
+        let target = words.next().unwrap_or("");
+        if !target.starts_with('@') {
+            return;
+        }
+        let Some(resources) = words.next().and_then(pdf_value) else {
+            return;
+        };
+        // `pdf:put @pgfpatterns << /pgfpat21 @pgfpatternobject21 >>`: the
+        // names a `scn` will select, and the stream each one is.
+        if target == "@pgfpatterns" {
+            if let PdfValue::Dict(patterns) = resources {
+                for (name, value) in patterns {
+                    if let PdfValue::Ref(object) = value {
+                        self.pdf_patterns.push((name, object));
+                    }
+                }
+            }
+            return;
+        }
+        // `pdf:put @pgfextgs << /pgf@ca0.5 << /ca 0.5 >> >>`: an object
+        // the driver later names in `/ExtGState`, and a `/pgf@ca0.5 gs`
+        // selects.  Its entries are the graphics states with an alpha.
+        if target != "@resources" {
+            if let PdfValue::Dict(entries) = resources {
+                for (name, state) in entries {
+                    let Some(alpha) = state
+                        .get("ca")
+                        .or_else(|| state.get("CA"))
+                        .and_then(PdfValue::num)
+                    else {
+                        continue;
+                    };
+                    let alpha = alpha.clamp(0.0, 1.0);
+                    match &mut self.pdf_form {
+                        Some(form) => form.gstates.push((name, alpha)),
+                        None => self.pdf_gstates.push((name, alpha)),
+                    }
+                }
+            }
+            return;
+        }
+        let height = self.pdf_form.as_ref().map_or(0, |form| form.height);
+        let shadings: &[(String, PdfValue)] = match resources.get("Shading") {
+            Some(PdfValue::Dict(shadings)) => shadings,
+            _ => &[],
+        };
+        for (name, dict) in shadings {
+            let Some(paint) = pdf_paint(dict, height, &self.pdf_streams) else {
+                continue;
+            };
+            match &mut self.pdf_form {
+                Some(form) => form.shadings.push((name.clone(), paint)),
+                None => self.pdf_shadings.push((name.clone(), paint)),
+            }
+        }
+        if let Some(PdfValue::Dict(states)) = resources.get("ExtGState") {
+            for (name, state) in states {
+                let alpha = state
+                    .get("ca")
+                    .or_else(|| state.get("CA"))
+                    .and_then(PdfValue::num)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                match &mut self.pdf_form {
+                    Some(form) => form.gstates.push((name.clone(), alpha)),
+                    None => self.pdf_gstates.push((name.clone(), alpha)),
+                }
+            }
+        }
+    }
+
+    /// `pdf:stream @name (program) <<dict>>`: a stream the driver defines
+    /// for a later resource.  A functional shading's calculator function is
+    /// one, and the shading dictionary names it with `@name`.
+    fn pdf_stream(&mut self, argument: &str) {
+        let Some(rest) = argument.trim_start().strip_prefix('@') else {
+            return;
+        };
+        let Some((name, rest)) = rest.split_once(char::is_whitespace) else {
+            return;
+        };
+        let mut syntax = PdfSyntax::new(rest);
+        let Some(PdfValue::Text(data)) = syntax.value() else {
+            return;
+        };
+        let dict = syntax.value();
+        self.pdf_streams
+            .push((name.to_string(), PdfStream { data, dict }));
+    }
+
+    /// The alpha a `/GSn gs` selects, when the resources defined `GSn`.
+    fn pdf_alpha_of(&self, argument: &str) -> Option<f64> {
+        let mut words = argument.split_whitespace();
+        let (Some(name), Some("gs"), None) = (words.next(), words.next(), words.next()) else {
+            return None;
+        };
+        let name = name.strip_prefix('/')?;
+        self.pdf_form
+            .as_ref()
+            .and_then(|form| {
+                form.gstates
+                    .iter()
+                    .find(|(named, _)| named == name)
+                    .map(|(_, alpha)| *alpha)
+            })
+            .or_else(|| {
+                self.pdf_gstates
+                    .iter()
+                    .find(|(named, _)| named == name)
+                    .map(|(_, alpha)| *alpha)
+            })
+    }
+
+    /// `pdf:code /Sh sh`: paint the named shading over the form's box.
+    ///
+    /// PDF's `sh` paints a shading over the clip region, and a form's clip
+    /// is its box, so the paint is exactly the box.  Returns whether the
+    /// argument was one, so that any other `pdf:code` still goes to the
+    /// interpreter.
+    fn pdf_shade(&mut self, argument: &str) -> bool {
+        let mut words = argument.split_whitespace();
+        let (Some(name), Some(operator), None) = (words.next(), words.next(), words.next()) else {
+            return false;
+        };
+        if operator != "sh" {
+            return false;
+        }
+        let Some(name) = name.strip_prefix('/') else {
+            return false;
+        };
+        let Some(form) = &self.pdf_form else {
+            return false;
+        };
+        let (width, height) = (form.width, form.height);
+        let named = form
+            .shadings
+            .iter()
+            .find(|(named, _)| named == name)
+            .or_else(|| self.pdf_shadings.iter().find(|(named, _)| named == name));
+        let Some((_, paint)) = named else {
+            return false;
+        };
+        match paint.clone() {
+            PdfPaint::Shading(shading) => {
+                let corner = |x: Scaled, y: Scaled| Point { x, y };
+                self.pdf_emit(Op::Path {
+                    start: corner(0, 0),
+                    segments: vec![
+                        Segment::Line(corner(width, 0)),
+                        Segment::Line(corner(width, height)),
+                        Segment::Line(corner(0, height)),
+                        Segment::Close,
+                    ],
+                    paint: Paint::Fill,
+                    colour: Colour::Gray(0),
+                    width: 0,
+                    dash: Vec::new(),
+                    join: 0,
+                    cap: 0,
+                    miter: 10.0,
+                    opacity: 1.0,
+                    shading: Some(shading),
+                    tiling: None,
+                    blend: None,
+                    mask: None,
+                    span: SourceSpan::SYNTHETIC,
+                });
+            }
+            // A functional shading was sampled into a bitmap; it paints the
+            // box the same way, so the image's two edges are the box's.
+            PdfPaint::Image {
+                origin,
+                u,
+                v,
+                data,
+                mime,
+            } => self.pdf_emit(Op::Image {
+                origin,
+                u,
+                v,
+                data,
+                mime,
+                interpolate: true,
+                span: SourceSpan::SYNTHETIC,
+            }),
+        }
+        true
+    }
+
+    /// One special at the page point the walk has reached.
+    ///
+    /// A `ps:` special is a fragment of pgf's PostScript program.  `ps:` and
+    /// `ps::` carry the same program; the second colon only asks the driver
+    /// to write it at once, and the scene has no deferred output.  The
+    /// special sits where `pgfo` puts the picture's origin.
     fn special(&mut self, s: &prelum_box::Special, x: Scaled, y: Scaled) {
         let Ok(text) = std::str::from_utf8(&s.text) else {
             return;
@@ -1495,6 +2980,50 @@ impl Walk<'_> {
             gs.feed(program, at, &mut sink);
             return;
         }
+        // `pdf:` is the dvipdfmx driver's syntax, and under `xetex` pgf uses
+        // it: `pgfsys-dvipdfmx.def` draws a path as a `pdf:bcontent`, one
+        // `pdf:code` special per PDF operator, and a `pdf:econtent`.  PDF's
+        // path and colour operators are PostScript's with shorter names, so
+        // the text is renamed and fed to the interpreter the `ps:` route
+        // already uses (docs/02 6.3 rule 4: a special is interpreted only
+        // when the scene can carry what it draws).
+        if let Some(rest) = s.text.strip_prefix(b"pdf:") {
+            self.pdf_special(rest, x, y);
+            return;
+        }
+        // dvips handles `PSfile=` itself rather than handing it to the
+        // prologue: a bare special that puts a bitmap down at the cursor,
+        // with no `@beginspecial` around it.
+        if file_special(&s.text) {
+            let Ok(text) = std::str::from_utf8(&s.text) else {
+                return;
+            };
+            let at = micro_gs::Point { x, y };
+            let (params, files, _) = special_parameters(text);
+            let Walk {
+                gs,
+                scene,
+                masks,
+                form_ops,
+                ..
+            } = self;
+            let page = Point { x: gs.page().x, y: gs.page().y };
+            let mut sink = PathSink {
+                ops: &mut scene.ops,
+                masks,
+                form_ops,
+                page,
+            };
+            gs.move_to(at);
+            for (name, value) in params {
+                gs.special_param(name, value);
+            }
+            for (name, value) in files {
+                gs.special_file(name, value);
+            }
+            gs.place_file(&mut sink);
+            return;
+        }
         let Some(rest) = s.text.strip_prefix(b"ps:") else {
             return;
         };
@@ -1519,7 +3048,7 @@ impl Walk<'_> {
             return;
         };
         let at = micro_gs::Point { x, y };
-        let (params, program) = special_parameters(text);
+        let (params, files, program) = special_parameters(text);
         let Walk { gs, scene, masks, form_ops, .. } = self;
         let page = Point { x: gs.page().x, y: gs.page().y };
         let mut sink = PathSink {
@@ -1533,6 +3062,9 @@ impl Walk<'_> {
         }
         for (name, value) in params {
             gs.special_param(name, value);
+        }
+        for (name, value) in files {
+            gs.special_file(name, value);
         }
         gs.feed(&program, at, &mut sink);
     }
@@ -1561,6 +3093,14 @@ impl Walk<'_> {
                     let font = self.font_id(l.font);
                     self.text_at(font, l.ch, l.dims.width, x, baseline);
                     x = x.saturating_add(l.dims.width);
+                }
+                // A native word is its glyphs, each where the shaper put it;
+                // the characters travel with the run so text mode can write
+                // the string the author set (docs/12 7.1).
+                Node::Word(w) => {
+                    let font = self.font_id(w.font);
+                    self.native_word(w, font, x, baseline);
+                    x = x.saturating_add(w.dims.width);
                 }
                 Node::HList(b) => {
                     self.flush();
@@ -1679,11 +3219,19 @@ impl Walk<'_> {
                     self.flush();
                     y = y.saturating_add(*w);
                 }
+                // A special in a vertical list is drawn where it sits, as
+                // dvips draws it: pgf places a dvipdfmx shading's form with
+                // one inside a `\vbox to <height>{\vfil\special{pdf:uxobj}...}`,
+                // so dropping it there leaves the shading undrawn.
+                Node::Special(s) => {
+                    self.flush();
+                    self.special(s, x, y);
+                }
                 Node::Penalty(_)
                 | Node::Glyph(_)
                 | Node::Ligature(_)
+                | Node::Word(_)
                 | Node::Ins(_)
-                | Node::Special(_)
                 | Node::Write(_)
                 | Node::Mark(_)
                 | Node::Adjust(_)
