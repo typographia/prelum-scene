@@ -1609,7 +1609,12 @@ impl Walk<'_> {
                 Node::Penalty(_) => {}
                 // An insertion takes no room in the list that holds it: its
                 // material belongs to \box<n>, which the page builder fills.
-                Node::Ins(_) | Node::Mark(_) | Node::Write(_) | Node::Adjust(_) | Node::SavePos => {}
+                Node::Ins(_)
+                | Node::Mark(_)
+                | Node::Write(_)
+                | Node::Adjust(_)
+                | Node::SavePos
+                | Node::Tag(_) => {}
                 // A `ps:` special is a piece of pgf's PostScript program; the
                 // ink it draws is not in the box list at all.
                 Node::Special(s) => {
@@ -1683,6 +1688,7 @@ impl Walk<'_> {
                 | Node::Mark(_)
                 | Node::Adjust(_)
                 | Node::SavePos
+                | Node::Tag(_)
                 | Node::Math(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();

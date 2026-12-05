@@ -140,6 +140,8 @@ fn rule_success_the_scene_follows_the_list_order() {
             Op::Group { .. } => "group",
             Op::EndGroup { .. } => "end-group",
             Op::PageBreak { .. } => "break",
+            // A mask is a fading's alpha channel; this page has none.
+            Op::Mask { .. } => "mask",
         })
         .collect();
     assert_eq!(kinds, ["text", "rect", "text", "break"]);
@@ -406,4 +408,20 @@ fn rule_failure_the_page_sits_on_its_paper_1() {
     };
     assert_eq!(*width, body.dims.width);
     assert_eq!(*height, body.dims.height + body.dims.depth);
+}
+
+#[test]
+fn a_tag_lowers_to_nothing() {
+    let plain = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 10),
+        glyph(0, u32::from(b'b'), 10),
+    ])]);
+    let tagged = page(vec![hbox(vec![
+        glyph(0, u32::from(b'a'), 10),
+        Node::Tag(4),
+        glyph(0, u32::from(b'b'), 10),
+    ])]);
+    let plain_scene = Scene::from_page(&plain, &fonts());
+    let tagged_scene = Scene::from_page(&tagged, &fonts());
+    assert_eq!(plain_scene.ops(), tagged_scene.ops());
 }
