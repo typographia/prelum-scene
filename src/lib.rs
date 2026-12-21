@@ -44,6 +44,9 @@ pub struct Font {
     pub name: Box<[u8]>,
     /// The size the font was loaded at, in scaled points.
     pub size: Scaled,
+    /// How far each glyph is shifted right inside its box (a letterspaced
+    /// font's half-space); zero for an ordinary font.
+    pub shift: Scaled,
 }
 
 impl Default for Font {
@@ -53,6 +56,7 @@ impl Default for Font {
         Font {
             name: b"nullfont".to_vec().into_boxed_slice(),
             size: 0,
+            shift: 0,
         }
     }
 }
@@ -516,6 +520,9 @@ pub struct Scene {
     /// therefore the scene's, not the page's; only the graphics state is
     /// reset between pages.
     gs: micro_gs::Interpreter,
+    /// Unmatched direction directives met while walking the pages
+    /// (e-TeX's `\endL or \endR problem` report).
+    direction_problems: prelum_box::direction::LrProblems,
 }
 
 impl Scene {
@@ -655,6 +662,7 @@ impl Scene {
                 pdf_gstates: Vec::new(),
                 pdf_patterns: Vec::new(),
                 pdf_alpha: 1.0,
+                problems: prelum_box::direction::LrProblems::default(),
             };
             // dvips concatenates the page's `\special{!...}` preamble into
             // one program before the page draws, and the program's
@@ -693,9 +701,10 @@ impl Scene {
             // The interpreter is the document's, and the prologue is
             // replayed so that a page which hoisted a later driver special
             // sees its definitions.
-            let Walk { gs, .. } = walk;
+            let Walk { gs, problems, .. } = walk;
             self.gs = gs;
             self.prologue = prologue;
+            self.direction_problems.add(problems);
         }
         self.ops.push(Op::PageBreak {
             width: paper.width,
@@ -708,6 +717,12 @@ impl Scene {
     #[must_use]
     pub fn ops(&self) -> &[Op] {
         &self.ops
+    }
+
+    /// Unmatched `\beginL`/`\beginR`/`\endL`/`\endR` counts met in the pages.
+    #[must_use]
+    pub fn direction_problems(&self) -> prelum_box::direction::LrProblems {
+        self.direction_problems
     }
 
     /// The fonts the scene refers to, in the order they were first used.
@@ -2081,6 +2096,8 @@ struct Walk<'a> {
     pdf_patterns: Vec<(String, String)>,
     /// The alpha a page-level `/GSn gs` selected.
     pdf_alpha: f64,
+    /// Unmatched direction directives met on the page.
+    problems: prelum_box::direction::LrProblems,
 }
 
 impl Walk<'_> {
@@ -2098,6 +2115,11 @@ impl Walk<'_> {
         let found = self.scene.add_font_in(font, space);
         self.scene.ids[at] = Some(found);
         found
+    }
+
+    /// The horizontal ink shift of a letterspaced source font.
+    fn shift_of(&self, font: u16) -> Scaled {
+        self.sources.get(usize::from(font)).map_or(0, |source| source.shift)
     }
 
     /// A character at the cursor, mapped when a picture frame is open.
@@ -3077,6 +3099,103 @@ impl Walk<'_> {
         baseline: Scaled,
         setting: GlueSetting,
     ) {
+        if let Some(placement) = prelum_box::direction::place(list, setting, x, inside) {
+            self.problems.add(placement.problems);
+            self.hlist_directed(list, inside, baseline, setting, &placement);
+            return;
+        }
+        self.hlist_flat(list, inside, x, baseline, setting);
+    }
+
+    /// A horizontal list that carries direction markers or inherits a
+    /// right-to-left run: each node is drawn at the x the placement gives it.
+    fn hlist_directed(
+        &mut self,
+        list: &[Node],
+        inside: prelum_box::Dimensions,
+        baseline: Scaled,
+        setting: GlueSetting,
+        placement: &prelum_box::direction::Placement,
+    ) {
+        for (index, node) in list.iter().enumerate() {
+            let at = placement.xs[index];
+            let advance = placement.advances[index];
+            match node {
+                Node::Glyph(g) => {
+                    let font = self.font_id(g.font);
+                    let shift = self.shift_of(g.font);
+                    self.text_at(font, g.ch, g.dims.width, at.saturating_add(shift), baseline);
+                }
+                Node::Ligature(l) => {
+                    let font = self.font_id(l.font);
+                    let shift = self.shift_of(l.font);
+                    self.text_at(font, l.ch, l.dims.width, at.saturating_add(shift), baseline);
+                }
+                Node::Word(w) => {
+                    let font = self.font_id(w.font);
+                    self.native_word(w, font, at, baseline);
+                }
+                Node::HList(b) => {
+                    self.flush();
+                    self.hlist(
+                        &b.list,
+                        b.dims,
+                        at,
+                        baseline.saturating_add(b.shift),
+                        b.setting,
+                    );
+                }
+                Node::VList(b) => {
+                    self.flush();
+                    self.vlist(
+                        &b.list,
+                        b.dims,
+                        at,
+                        baseline
+                            .saturating_add(b.shift)
+                            .saturating_sub(b.dims.height),
+                        b.setting,
+                    );
+                }
+                Node::Rule(r) => {
+                    self.flush();
+                    self.rule_h(r, inside, at, baseline);
+                }
+                Node::Glue(_) | Node::Kern(_) | Node::Math(_) => {
+                    self.flush();
+                }
+                Node::Penalty(_)
+                | Node::Ins(_)
+                | Node::Mark(_)
+                | Node::Write(_)
+                | Node::Adjust(_)
+                | Node::SavePos
+                | Node::Tag(_)
+                | Node::Dir(_) => {}
+                Node::Leaders(l) => {
+                    self.flush();
+                    self.leader_copies(l, at, baseline, advance, true);
+                }
+                Node::Special(s) => {
+                    self.flush();
+                    self.special(s, at, baseline);
+                }
+                Node::Discretionary(d) => {
+                    self.flush();
+                    self.hlist(&d.replace, inside, at, baseline, setting);
+                }
+            }
+        }
+    }
+
+    fn hlist_flat(
+        &mut self,
+        list: &[Node],
+        inside: prelum_box::Dimensions,
+        x: Scaled,
+        baseline: Scaled,
+        setting: GlueSetting,
+    ) {
         let mut x = x;
         // The glue of a list is rounded as a running total (tex.web:12439).
         let mut running = prelum_box::Running::default();
@@ -3084,14 +3203,16 @@ impl Walk<'_> {
             match node {
                 Node::Glyph(g) => {
                     let font = self.font_id(g.font);
-                    self.text_at(font, g.ch, g.dims.width, x, baseline);
+                    let shift = self.shift_of(g.font);
+                    self.text_at(font, g.ch, g.dims.width, x.saturating_add(shift), baseline);
                     x = x.saturating_add(g.dims.width);
                 }
                 // A ligature is one glyph: the scene draws the character it
                 // became, not the characters it replaced.
                 Node::Ligature(l) => {
                     let font = self.font_id(l.font);
-                    self.text_at(font, l.ch, l.dims.width, x, baseline);
+                    let shift = self.shift_of(l.font);
+                    self.text_at(font, l.ch, l.dims.width, x.saturating_add(shift), baseline);
                     x = x.saturating_add(l.dims.width);
                 }
                 // A native word is its glyphs, each where the shaper put it;
@@ -3154,7 +3275,10 @@ impl Walk<'_> {
                 | Node::Write(_)
                 | Node::Adjust(_)
                 | Node::SavePos
-                | Node::Tag(_) => {}
+                | Node::Tag(_)
+                // A direction directive draws nothing: the direction-aware
+                // walk decides the order of the runs around it.
+                | Node::Dir(_) => {}
                 // A `ps:` special is a piece of pgf's PostScript program; the
                 // ink it draws is not in the box list at all.
                 Node::Special(s) => {
@@ -3237,7 +3361,8 @@ impl Walk<'_> {
                 | Node::Adjust(_)
                 | Node::SavePos
                 | Node::Tag(_)
-                | Node::Math(_) => {}
+                | Node::Math(_)
+                | Node::Dir(_) => {}
                 Node::Discretionary(d) => {
                     self.flush();
                     let height = prelum_box::VList::natural(&d.replace, Scaled::MAX).height;

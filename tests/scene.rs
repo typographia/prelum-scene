@@ -31,10 +31,12 @@ fn fonts() -> Vec<Font> {
         Font {
             name: b"cmr10".to_vec().into_boxed_slice(),
             size: 10 * PT,
+            shift: 0,
         },
         Font {
             name: b"cmti10".to_vec().into_boxed_slice(),
             size: 10 * PT,
+            shift: 0,
         },
     ]
 }
@@ -600,4 +602,106 @@ fn rule_success_a_special_in_a_vertical_list_is_drawn() {
         "{:?}",
         scene.ops()
     );
+}
+
+
+#[test]
+fn rule_success_a_right_to_left_run_is_laid_from_its_right_edge() {
+    use prelum_box::DirKind;
+    // A 10pt rule, a 5pt kern and a 20pt rule read left to right would put
+    // the rules at 0 and 15.  Read right to left the whole run occupies the
+    // same 35pt, so the first rule is the rightmost one: at 25, and the
+    // second rule starts at 0.
+    let list = vec![
+        Node::Dir(DirKind::BeginR),
+        Node::rule(10, 1, 0),
+        Node::kern(5),
+        Node::rule(20, 1, 0),
+        Node::Dir(DirKind::EndR),
+    ];
+    let body = page(vec![hbox(list)]);
+    let scene = Scene::from_page(&body, &fonts());
+    let rects: Vec<i32> = scene
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            Op::Rect { x, .. } => Some(*x),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rects, vec![25, 0]);
+    assert!(!scene.direction_problems().any());
+}
+
+#[test]
+fn rule_success_a_box_inside_a_right_to_left_run_is_not_mirrored() {
+    use prelum_box::DirKind;
+    // A display formula keeps its own left-to-right layout even inside an
+    // RTL run: the run moves the box as a unit, not its contents.
+    let inner = hbox(vec![
+        Node::rule(10, 1, 0),
+        Node::kern(5),
+        Node::rule(20, 1, 0),
+    ]);
+    let outer = hbox(vec![
+        Node::Dir(DirKind::BeginR),
+        inner,
+        Node::Dir(DirKind::EndR),
+    ]);
+    let body = page(vec![hbox(vec![outer])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let rects: Vec<i32> = scene
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            Op::Rect { x, .. } => Some(*x),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rects, vec![0, 15]);
+}
+
+#[test]
+fn rule_failure_unmatched_direction_directives_are_reported() {
+    use prelum_box::DirKind;
+    // `\beginL\endL\endL`: one end closes nothing.  The report is e-TeX's
+    // `\endL or \endR problem (0 missing, 1 extra)` (etex.ch:3979-3984).
+    let list = vec![
+        Node::Dir(DirKind::BeginL),
+        Node::Dir(DirKind::EndL),
+        Node::Dir(DirKind::EndL),
+    ];
+    let body = page(vec![hbox(list)]);
+    let scene = Scene::from_page(&body, &fonts());
+    let problems = scene.direction_problems();
+    assert_eq!((problems.missing, problems.extra), (0, 1));
+    assert_eq!(
+        problems.report().as_deref(),
+        Some("\\endL or \\endR problem (0 missing, 1 extra)")
+    );
+    // An open run never closed is the other half of the count.
+    let open = page(vec![hbox(vec![Node::Dir(DirKind::BeginR)])]);
+    let scene = Scene::from_page(&open, &fonts());
+    let problems = scene.direction_problems();
+    assert_eq!((problems.missing, problems.extra), (1, 0));
+}
+
+
+#[test]
+fn rule_success_a_letterspaced_font_shifts_the_glyph_half_its_extra_width() {
+    // pdfTeX's letterspaced font widens the glyph's box by delta and moves
+    // the ink right by half of it (pdftex.web:17724-17793): a 110sp glyph
+    // box with delta 10 starts its ink at 5.
+    let mut sources = fonts();
+    sources[0].shift = 5;
+    let body = page(vec![hbox(vec![glyph(0, u32::from(b'A'), 110)])]);
+    let scene = Scene::from_page(&body, &sources);
+    match texts(&scene)[0] {
+        Op::Text { x, width, glyphs, .. } => {
+            assert_eq!(*x, 5);
+            assert_eq!(*width, 110);
+            assert_eq!(glyphs[0].advance, 110);
+        }
+        other => panic!("expected text, got {other:?}"),
+    }
 }
