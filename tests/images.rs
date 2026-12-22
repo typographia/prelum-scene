@@ -508,3 +508,108 @@ fn rule_failure_malformed_and_encrypted_pdfs_draw_nothing() {
         scene.ops()
     );
 }
+
+fn internal_image_payload(
+    kind: u8,
+    width: i32,
+    height: i32,
+    depth: i32,
+    page: i32,
+    path: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = b"\0prelum-image\0".to_vec();
+    out.push(kind);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&depth.to_le_bytes());
+    out.extend_from_slice(&page.to_le_bytes());
+    out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+    out.extend_from_slice(path);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn rule_success_internal_image_whatsit_places_the_recorded_box() {
+    let special = internal_image_payload(0, 10 * PT, 20 * PT, 5 * PT, 1, b"pic.png", b"png");
+    let page = VList::packed(
+        vec![Node::HList(HList {
+            list: vec![Node::special(special)],
+            dims: Dimensions::new(10 * PT, 20 * PT, 5 * PT),
+            shift: 0,
+            setting: Default::default(),
+        })],
+        Target::Natural,
+        0,
+    );
+    let fonts: Vec<Font> = Vec::new();
+    let scene = Scene::from_page(&page, &fonts);
+    let images = image_ops(&scene);
+    assert_eq!(images.len(), 1, "{:?}", scene.ops());
+    let Op::Image {
+        origin,
+        u,
+        v,
+        data,
+        mime,
+        ..
+    } = images[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(*mime, "image/png");
+    assert_eq!(&**data, b"png");
+    assert_eq!((origin.x, origin.y), (0, 0));
+    assert_eq!((u.x, u.y), (10 * PT, 0));
+    assert_eq!((v.x, v.y), (0, 25 * PT));
+}
+
+#[test]
+fn rule_success_internal_pdf_image_marks_selected_pages_only() {
+    let pdf = b"%PDF-1.4\n%%EOF\n";
+    let page = VList::packed(
+        vec![Node::HList(HList {
+            list: vec![
+                Node::special(internal_image_payload(
+                    2,
+                    10 * PT,
+                    10 * PT,
+                    0,
+                    1,
+                    b"doc.pdf",
+                    pdf,
+                )),
+                Node::special(internal_image_payload(
+                    2,
+                    10 * PT,
+                    10 * PT,
+                    0,
+                    2,
+                    b"doc.pdf",
+                    pdf,
+                )),
+            ],
+            dims: Dimensions::new(20 * PT, 10 * PT, 0),
+            shift: 0,
+            setting: Default::default(),
+        })],
+        Target::Natural,
+        0,
+    );
+    let fonts: Vec<Font> = Vec::new();
+    let scene = Scene::from_page(&page, &fonts);
+    let images = image_ops(&scene);
+    assert_eq!(images.len(), 2, "{:?}", scene.ops());
+    let Op::Image { data, mime, .. } = images[0] else {
+        unreachable!()
+    };
+    assert_eq!(*mime, "application/pdf");
+    assert_eq!(&**data, pdf);
+    let Op::Image { data, .. } = images[1] else {
+        unreachable!()
+    };
+    assert_eq!(&data[..pdf.len()], pdf);
+    assert_eq!(&data[pdf.len()..], b"\n%PRELUM-PAGE:2\n");
+}

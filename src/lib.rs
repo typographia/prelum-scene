@@ -14,7 +14,9 @@
 //! `prelum_box::print_scaled` in the writer.
 
 use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode, PdfWhat};
-use prelum_box::{GlueSetting, LeaderKind, Leaders, Node, Scaled, VList};
+
+mod internal_image;
+use prelum_box::{Dimensions, GlueSetting, HList, LeaderKind, Leaders, Node, Scaled, VList};
 pub use prelum_input::{Digest, SourceSpan};
 
 mod codec;
@@ -658,6 +660,29 @@ impl Scene {
         self.push_page_inner(page, fonts, spaces, paper);
     }
 
+    /// Walk a shipped horizontal box as a page (`\shipout\hbox{...}`).
+    ///
+    /// `ship_out` takes either a vbox or an hbox; an hbox page's top edge
+    /// sits at the paper's top and its baseline is its height below it.
+    pub fn push_hbox_page_on_coded(
+        &mut self,
+        page: &HList,
+        fonts: &[Font],
+        spaces: &[CodeSpace],
+        paper: Paper,
+    ) {
+        let dims = page.dims;
+        self.push_page_nodes(
+            &page.list,
+            dims,
+            page.setting,
+            true,
+            fonts,
+            spaces,
+            paper,
+        );
+    }
+
     fn push_page_inner(
         &mut self,
         page: &VList,
@@ -665,10 +690,33 @@ impl Scene {
         spaces: &[CodeSpace],
         paper: Paper,
     ) {
+        let dims = page.dims;
+        self.push_page_nodes(
+            &page.list,
+            dims,
+            page.setting,
+            false,
+            fonts,
+            spaces,
+            paper,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_page_nodes(
+        &mut self,
+        page_list: &[Node],
+        dims: Dimensions,
+        setting: GlueSetting,
+        horizontal_page: bool,
+        fonts: &[Font],
+        spaces: &[CodeSpace],
+        paper: Paper,
+    ) {
         // A document says how big its paper is with `\special{papersize=}`,
         // which is what dvips reads too (the `.pro` files write it).  The
         // box knows only `\vsize`.
-        let paper = match papersize(page) {
+        let paper = match papersize_list(page_list) {
             Some((width, height)) => Paper {
                 width,
                 height,
@@ -678,14 +726,14 @@ impl Scene {
         };
         // A caller that knows only where the box sits leaves the size zero,
         // and the box says how big the contents are.
-        let height = page.dims.height.saturating_add(page.dims.depth);
+        let height = dims.height.saturating_add(dims.depth);
         // dvips treats `\special{!...}` as preamble: it runs before the
         // page's marks wherever it sits.  Running one in place put a driver
         // procedure's `def` after the box that called it -- a fading's
         // `pgfe` at line 16199 against its own `/BP pdfmark` at 67.
         {
             let mut hoisted = Vec::new();
-            prologues(&page.list, &mut hoisted);
+            prologues(page_list, &mut hoisted);
             if !hoisted.is_empty() {
                 self.prologue.extend(hoisted);
                 self.joined_prologue_dirty = true;
@@ -695,7 +743,7 @@ impl Scene {
             width: if paper.width > 0 {
                 paper.width
             } else {
-                page.dims.width
+                dims.width
             },
             height: if paper.height > 0 {
                 paper.height
@@ -780,7 +828,17 @@ impl Scene {
                 };
                 gs.prologue("TeXDict begin 0 0 1000 72 72 () @start clear 0 0 moveto", &mut sink);
             }
-            walk.vlist(&page.list, page.dims, paper.x, paper.y, page.setting);
+            if horizontal_page {
+                walk.hlist(
+                    page_list,
+                    dims,
+                    paper.x,
+                    paper.y.saturating_add(dims.height),
+                    setting,
+                );
+            } else {
+                walk.vlist(page_list, dims, paper.x, paper.y, setting);
+            }
             walk.flush();
             // The interpreter is the document's, and the prologue is
             // replayed so that a page which hoisted a later driver special
@@ -927,7 +985,7 @@ struct Run {
 
 /// The walk: the scene being built, the source font table, and the run.
 /// The paper a page box declares, from `\special{papersize=<w>pt,<h>pt}`.
-fn papersize(page: &VList) -> Option<(Scaled, Scaled)> {
+fn papersize_list(page: &[Node]) -> Option<(Scaled, Scaled)> {
     // The special sits at the top of the page, but a page built by an output
     // routine can hold it one box down, so the walk looks through boxes too.
     fn find(nodes: &[Node]) -> Option<(Scaled, Scaled)> {
@@ -979,7 +1037,7 @@ fn papersize(page: &VList) -> Option<(Scaled, Scaled)> {
         }
         None
     }
-    for node in &page.list {
+    for node in page {
         let Node::Special(special) = node else {
             if let Some(found) = match node {
                 Node::HList(b) => find(&b.list),
@@ -3329,6 +3387,45 @@ impl Walk<'_> {
         true
     }
 
+    /// A `\pdfrefximage` or XeTeX picture whatsit: place the file's bytes
+    /// in the box whose dimensions the engine recorded.
+    fn internal_image(&mut self, image: internal_image::Decoded<'_>, x: Scaled, y: Scaled) {
+        let height = image.height.max(0);
+        let depth = image.depth.max(0);
+        let width = image.width.max(0);
+        if width <= 0 || height.saturating_add(depth) <= 0 {
+            return;
+        }
+        let mut data = std::sync::Arc::<[u8]>::from(image.data);
+        if image.mime == "application/pdf" && image.page > 1 {
+            let mut wrapped = Vec::with_capacity(data.len() + 24);
+            wrapped.extend_from_slice(&data);
+            wrapped.extend_from_slice(
+                format!("\n%PRELUM-PAGE:{}\n", image.page).as_bytes(),
+            );
+            data = std::sync::Arc::from(wrapped);
+        }
+        let op = Op::Image {
+            origin: Point {
+                x,
+                y: y.saturating_sub(height),
+            },
+            u: Point { x: width, y: 0 },
+            v: Point { x: 0, y: height.saturating_add(depth) },
+            data,
+            mime: image.mime,
+            interpolate: false,
+            span: SourceSpan::SYNTHETIC,
+        };
+        match &mut self.pdf_form {
+            Some(form) => {
+                form.boxed = true;
+                form.ops.push(op);
+            }
+            None => self.scene.ops.push(op),
+        }
+    }
+
     /// One special at the page point the walk has reached.
     ///
     /// A `ps:` special is a fragment of pgf's PostScript program.  `ps:` and
@@ -3338,6 +3435,10 @@ impl Walk<'_> {
     fn special(&mut self, s: &prelum_box::Special, x: Scaled, y: Scaled) {
         if let Some(what) = pdf_whatsit::decode(&s.text) {
             self.pdf_whatsit(what, x, y);
+            return;
+        }
+        if let Some(image) = internal_image::decode(&s.text) {
+            self.internal_image(image, x, y);
             return;
         }
         let Ok(text) = std::str::from_utf8(&s.text) else {
