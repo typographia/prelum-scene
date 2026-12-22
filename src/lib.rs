@@ -13,6 +13,7 @@
 //! No floats: a coordinate is a scaled point count, and the only conversion is
 //! `prelum_box::print_scaled` in the writer.
 
+use prelum_box::pdf_whatsit::{self, ColorStackCommand, LiteralMode, PdfWhat};
 use prelum_box::{GlueSetting, LeaderKind, Leaders, Node, Scaled, VList};
 pub use prelum_input::{Digest, SourceSpan};
 
@@ -713,6 +714,16 @@ impl Scene {
             let mut gs = std::mem::take(&mut self.gs);
             gs.new_page(micro_gs::Point { x: paper.x, y: paper.y });
             gs.set_paper(paper.width, paper.height);
+            let mut pdf_gs = micro_gs::Interpreter::new();
+            pdf_gs.new_page(micro_gs::Point { x: 0, y: 0 });
+            pdf_gs.set_paper(paper.width, paper.height);
+            let height_bp = f64::from(paper.height) / micro_gs::SP_PER_BP;
+            let mut no_paths: Vec<micro_gs::Path> = Vec::new();
+            pdf_gs.feed(
+                &format!("1 0 0 -1 0 {height_bp:.6} pdf_concat"),
+                micro_gs::Point { x: 0, y: 0 },
+                &mut no_paths,
+            );
             let mut walk = Walk {
                 scene: self,
                 sources: fonts,
@@ -728,6 +739,12 @@ impl Scene {
                 pdf_gstates: Vec::new(),
                 pdf_patterns: Vec::new(),
                 pdf_alpha: 1.0,
+                pdf_gs,
+                pdf_ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                pdf_saved: Vec::new(),
+                pdf_origin: (0, paper.height),
+                pdf_colors: Vec::new(),
+                pdf_active: false,
                 problems: prelum_box::direction::LrProblems::default(),
             };
             // dvips concatenates the page's `\special{!...}` preamble into
@@ -2157,6 +2174,40 @@ fn segment(s: &micro_gs::Segment) -> Segment {
     }
 }
 
+fn affine_is_identity(m: &[f64; 6]) -> bool {
+    (m[0] - 1.0).abs() < 1e-9
+        && m[1].abs() < 1e-9
+        && m[2].abs() < 1e-9
+        && (m[3] - 1.0).abs() < 1e-9
+        && m[4].abs() < 1e-9
+        && m[5].abs() < 1e-9
+}
+
+fn affine_compose(inner: [f64; 6], outer: [f64; 6]) -> [f64; 6] {
+    let [a, b, c, d, e, f] = inner;
+    let [oa, ob, oc, od, oe, of] = outer;
+    [
+        a * oa + b * oc,
+        a * ob + b * od,
+        c * oa + d * oc,
+        c * ob + d * od,
+        e * oa + f * oc + oe,
+        e * ob + f * od + of,
+    ]
+}
+
+fn parse_pdf_matrix(data: &[u8]) -> Option<[f64; 4]> {
+    let text = std::str::from_utf8(data).ok()?;
+    let values: Vec<f64> = text
+        .split_whitespace()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    match values.as_slice() {
+        [a, b, c, d, ..] => Some([*a, *b, *c, *d]),
+        _ => None,
+    }
+}
+
 struct Walk<'a> {
     scene: &'a mut Scene,
     sources: &'a [Font],
@@ -2189,11 +2240,189 @@ struct Walk<'a> {
     pdf_patterns: Vec<(String, String)>,
     /// The alpha a page-level `/GSn gs` selected.
     pdf_alpha: f64,
+    /// The pdfTeX PDF backend's independent interpreter: raw PDF content
+    /// emitted by `\pdfliteral` and colour stacks maps PDF page coordinates to
+    /// the scene.
+    pdf_gs: micro_gs::Interpreter,
+    /// The PDF graphics transformation on absolute DVI page coordinates,
+    /// top-down big points to scene top-down big points.
+    pdf_ctm: [f64; 6],
+    /// The PDF graphics state stack (`q`/`Q`, `\pdfsave`/`\pdfrestore`).
+    pdf_saved: Vec<[f64; 6]>,
+    /// pdfTeX's current PDF origin in absolute DVI scaled points.
+    pdf_origin: (Scaled, Scaled),
+    /// Colour stack state: current colour and saved colours per stack.
+    pdf_colors: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    /// Whether a PDF backend operation has set the drawing state.
+    pdf_active: bool,
     /// Unmatched direction directives met on the page.
     problems: prelum_box::direction::LrProblems,
 }
 
 impl Walk<'_> {
+    fn current_paint(&self) -> (micro_gs::Colour, f64) {
+        if self.pdf_active {
+            self.pdf_gs.current_paint()
+        } else {
+            self.gs.current_paint()
+        }
+    }
+
+    fn pdf_matrix(&self) -> Option<[f64; 6]> {
+        (!affine_is_identity(&self.pdf_ctm)).then_some(self.pdf_ctm)
+    }
+
+    fn pdf_gs_feed(&mut self, program: &str, x: Scaled, y: Scaled) {
+        let Walk {
+            pdf_gs,
+            scene,
+            masks,
+            form_ops,
+            ..
+        } = self;
+        let mut sink = PathSink {
+            ops: &mut scene.ops,
+            masks,
+            form_ops,
+            page: Point { x: 0, y: 0 },
+        };
+        pdf_gs.feed(program, micro_gs::Point { x, y }, &mut sink);
+    }
+
+    fn pdf_set_origin(&mut self, x: Scaled, y: Scaled) {
+        let (ox, oy) = self.pdf_origin;
+        let dx = f64::from(x - ox) / micro_gs::SP_PER_BP;
+        let dy = f64::from(oy - y) / micro_gs::SP_PER_BP;
+        self.pdf_origin = (x, y);
+        if dx.abs() >= 1e-9 || dy.abs() >= 1e-9 {
+            self.pdf_gs_feed(
+                &format!("1 0 0 1 {dx:.6} {dy:.6} pdf_concat"),
+                x,
+                y,
+            );
+        }
+    }
+
+    fn pdf_cm(&mut self, m: [f64; 6]) {
+        let ox = f64::from(self.pdf_origin.0) / micro_gs::SP_PER_BP;
+        let oy = f64::from(self.pdf_origin.1) / micro_gs::SP_PER_BP;
+        let to_user = [1.0, 0.0, 0.0, -1.0, -ox, oy];
+        let from_user = [1.0, 0.0, 0.0, -1.0, ox, oy];
+        let mapped = affine_compose(affine_compose(affine_compose(to_user, m), from_user), self.pdf_ctm);
+        self.pdf_ctm = mapped;
+    }
+
+    fn pdf_apply_ops(&mut self, text: &str) {
+        let mut history: Vec<&str> = Vec::with_capacity(6);
+        for word in text.split_whitespace() {
+            match word {
+                "q" => self.pdf_saved.push(self.pdf_ctm),
+                "Q" => {
+                    if let Some(saved) = self.pdf_saved.pop() {
+                        self.pdf_ctm = saved;
+                    }
+                }
+                "cm" if history.len() >= 6 => {
+                    let numbers: Option<Vec<f64>> = history[history.len() - 6..]
+                        .iter()
+                        .map(|part| part.parse().ok())
+                        .collect();
+                    if let Some(numbers) = numbers {
+                        if let [a, b, c, d, e, f] = numbers[..] {
+                            self.pdf_cm([a, b, c, d, e, f]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if history.len() == 6 {
+                history.remove(0);
+            }
+            history.push(word);
+        }
+    }
+
+    fn pdf_feed_text(&mut self, text: &str, x: Scaled, y: Scaled) {
+        self.pdf_apply_ops(text);
+        let program = pdf_operators(text);
+        self.pdf_gs_feed(&program, x, y);
+    }
+
+    fn pdf_whatsit(&mut self, what: PdfWhat<'_>, x: Scaled, y: Scaled) {
+        self.pdf_active = true;
+        match what {
+            PdfWhat::Save => {
+                self.pdf_set_origin(x, y);
+                self.pdf_saved.push(self.pdf_ctm);
+                self.pdf_gs_feed("gsave", x, y);
+            }
+            PdfWhat::Restore => {
+                self.pdf_set_origin(x, y);
+                self.pdf_gs_feed("grestore", x, y);
+                if let Some(saved) = self.pdf_saved.pop() {
+                    self.pdf_ctm = saved;
+                }
+            }
+            PdfWhat::SetMatrix(data) => {
+                self.pdf_set_origin(x, y);
+                let Some([a, b, c, d]) = parse_pdf_matrix(data) else {
+                    return;
+                };
+                self.pdf_cm([a, b, c, d, 0.0, 0.0]);
+                self.pdf_gs_feed(
+                    &format!("{a:.6} {b:.6} {c:.6} {d:.6} 0 0 pdf_concat"),
+                    x,
+                    y,
+                );
+            }
+            PdfWhat::Literal { mode, data } => {
+                if mode == LiteralMode::SetOrigin {
+                    self.pdf_set_origin(x, y);
+                }
+                if let Ok(text) = std::str::from_utf8(data) {
+                    self.pdf_feed_text(text, x, y);
+                }
+            }
+            PdfWhat::ColorStack {
+                stack,
+                command,
+                data,
+            } => {
+                let index = usize::try_from(stack.max(0)).unwrap_or(0);
+                while self.pdf_colors.len() <= index {
+                    self.pdf_colors
+                        .push((b"0 g 0 G".to_vec(), Vec::new()));
+                }
+                let next = match command {
+                    ColorStackCommand::Set => {
+                        self.pdf_colors[index].0 = data.to_vec();
+                        Some(self.pdf_colors[index].0.clone())
+                    }
+                    ColorStackCommand::Push => {
+                        let previous = self.pdf_colors[index].0.clone();
+                        self.pdf_colors[index].1.push(previous);
+                        self.pdf_colors[index].0 = data.to_vec();
+                        Some(data.to_vec())
+                    }
+                    ColorStackCommand::Pop => {
+                        if let Some(previous) = self.pdf_colors[index].1.pop() {
+                            self.pdf_colors[index].0 = previous;
+                            Some(self.pdf_colors[index].0.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    ColorStackCommand::Current => Some(self.pdf_colors[index].0.clone()),
+                };
+                if let Some(next) = next {
+                    if let Ok(text) = std::str::from_utf8(&next) {
+                        self.pdf_feed_text(text, x, y);
+                    }
+                }
+            }
+        }
+    }
+
     /// The scene identifier of a font, assigned on first use.
     fn font_id(&mut self, id: u16) -> FontId {
         let at = id as usize;
@@ -2221,14 +2450,20 @@ impl Walk<'_> {
     /// moves it with the picture's transformation, so the run is broken
     /// there and each glyph is placed where the transformation sends it.
     fn text_at(&mut self, font: FontId, code: u32, advance: Scaled, x: Scaled, y: Scaled) {
+        let pdf_matrix = self.pdf_matrix();
         if !self.gs.in_picture() {
-            self.glyph(font, code, advance, x, y);
+            if let Some(matrix) = pdf_matrix {
+                self.stack_glyph(font, code, advance, x, y, Some(matrix));
+            } else {
+                self.glyph(font, code, advance, x, y);
+            }
             return;
         }
-        // The program's own coordinates, and the matrix that places them:
-        // what dvips's `moveto` + `show` under the CTM means.  The local y
-        // is the program's (up) and the scene's is down, so it is negated.
         let (local, matrix) = self.gs.text_place(micro_gs::Point { x, y });
+        let matrix = match pdf_matrix {
+            Some(pdf) => affine_compose(matrix, pdf),
+            None => matrix,
+        };
         let keep = self.run.as_ref().map(|run| run.matrix) == Some(Some(matrix));
         if !keep {
             self.flush();
@@ -2261,7 +2496,7 @@ impl Walk<'_> {
         if word.glyphs.is_empty() {
             return;
         }
-        let (program_colour, opacity) = self.gs.current_paint();
+        let (program_colour, opacity) = self.current_paint();
         let mut run = Run {
             x,
             y,
@@ -2269,7 +2504,7 @@ impl Walk<'_> {
             width: 0,
             glyphs: Vec::with_capacity(word.glyphs.len()),
             text: Some(word.chars.clone()),
-            matrix: None,
+            matrix: self.pdf_matrix(),
             colour: paint_of(program_colour),
             opacity,
         };
@@ -2306,7 +2541,7 @@ impl Walk<'_> {
         // kern between two of them means the next glyph is not at
         // `x + advance`, and the run has to break there or the kerning of
         // a formula is lost.
-        let (program_colour, opacity) = self.gs.current_paint();
+        let (program_colour, opacity) = self.current_paint();
         let colour = paint_of(program_colour);
         let continues = matches!(
             &self.run,
@@ -2464,14 +2699,15 @@ impl Walk<'_> {
     /// takes it.
     fn rule_rect(&mut self, x: Scaled, y: Scaled, width: Scaled, height: Scaled) {
         if !self.gs.in_picture() {
-            let (colour, opacity) = self.gs.current_paint();
+            let (colour, opacity) = self.current_paint();
+            let turn = self.pdf_matrix().map(Box::new);
             self.emit(Op::Rect {
                 x,
                 y,
                 width,
                 height,
                 colour: paint_of(colour),
-                turn: None,
+                turn,
                 opacity,
                 span: SourceSpan::SYNTHETIC,
             });
@@ -2491,7 +2727,7 @@ impl Walk<'_> {
         let start = corner(x, y);
         let across = corner(x.saturating_add(width), y);
         let behind = corner(x, y.saturating_add(height));
-        let (colour, opacity) = self.gs.current_paint();
+        let (colour, opacity) = self.current_paint();
         // A translated or flipped frame keeps the rule axis-aligned and it is
         // written as it stands; a turned one keeps its own box and hands the
         // writer the frame's matrix, so a turned rule is still a `<rect>`.
@@ -3074,6 +3310,10 @@ impl Walk<'_> {
     /// to write it at once, and the scene has no deferred output.  The
     /// special sits where `pgfo` puts the picture's origin.
     fn special(&mut self, s: &prelum_box::Special, x: Scaled, y: Scaled) {
+        if let Some(what) = pdf_whatsit::decode(&s.text) {
+            self.pdf_whatsit(what, x, y);
+            return;
+        }
         let Ok(text) = std::str::from_utf8(&s.text) else {
             return;
         };
