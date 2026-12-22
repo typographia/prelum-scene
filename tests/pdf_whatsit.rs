@@ -145,3 +145,39 @@ fn pdf_colorstack_push_and_pop_restore_colour() {
         .collect();
     assert_eq!(colours, vec![Colour::Rgb(0, 255, 0)]);
 }
+
+#[test]
+fn pdf_literal_origins_round_the_absolute_position_to_three_decimals() {
+    const SP_PER_BP: f64 = 65_536.0 * 7227.0 / 7200.0;
+    fn sp_of(bp: f64) -> i32 {
+        (bp * SP_PER_BP).round() as i32
+    }
+    let first = sp_of(276.064615);
+    let step = sp_of(21.336671);
+    let body = page(vec![hbox(vec![
+        Node::Kern(first),
+        special(pdf_whatsit::literal(
+            LiteralMode::SetOrigin,
+            b"0 0 10 10 re f",
+        )),
+        Node::Kern(step),
+        special(pdf_whatsit::literal(
+            LiteralMode::SetOrigin,
+            b"0 0 10 10 re f",
+        )),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let starts: Vec<i32> = scene
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            Op::Path { start, .. } => Some(start.x),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 2, "both literals draw a rectangle");
+    // 276.064611 -> 276.065 and 297.401286 -> 297.401: the second shift is
+    // 21.336, not round(21.336674) = 21.337.
+    assert_eq!(starts[0], sp_of(276.065));
+    assert_eq!(starts[1], sp_of(297.401));
+}

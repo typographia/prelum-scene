@@ -743,6 +743,8 @@ impl Scene {
                 pdf_ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 pdf_saved: Vec::new(),
                 pdf_origin: (0, paper.height),
+                pdf_page_height: paper.height,
+                pdf_origin_emitted: (0.0, 0.0),
                 pdf_colors: Vec::new(),
                 pdf_active: false,
                 problems: prelum_box::direction::LrProblems::default(),
@@ -2183,6 +2185,17 @@ fn affine_is_identity(m: &[f64; 6]) -> bool {
         && m[5].abs() < 1e-9
 }
 
+/// Round a big-point coordinate the way pdfTeX prints it to
+/// `\pdfdecimaldigits` (three) decimal places.
+fn pdf_decimal(value: f64) -> f64 {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if rounded == 0.0 {
+        0.0
+    } else {
+        rounded
+    }
+}
+
 fn affine_compose(inner: [f64; 6], outer: [f64; 6]) -> [f64; 6] {
     let [a, b, c, d, e, f] = inner;
     let [oa, ob, oc, od, oe, of] = outer;
@@ -2251,6 +2264,12 @@ struct Walk<'a> {
     pdf_saved: Vec<[f64; 6]>,
     /// pdfTeX's current PDF origin in absolute DVI scaled points.
     pdf_origin: (Scaled, Scaled),
+    /// The page height, which turns the top-down DVI origin into PDF's
+    /// bottom-up coordinate.
+    pdf_page_height: Scaled,
+    /// The absolute PDF origin last handed to the interpreter, in big points
+    /// rounded to pdfTeX's `\pdfdecimaldigits` (3).
+    pdf_origin_emitted: (f64, f64),
     /// Colour stack state: current colour and saved colours per stack.
     pdf_colors: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     /// Whether a PDF backend operation has set the drawing state.
@@ -2290,13 +2309,20 @@ impl Walk<'_> {
     }
 
     fn pdf_set_origin(&mut self, x: Scaled, y: Scaled) {
-        let (ox, oy) = self.pdf_origin;
-        let dx = f64::from(x - ox) / micro_gs::SP_PER_BP;
-        let dy = f64::from(oy - y) / micro_gs::SP_PER_BP;
         self.pdf_origin = (x, y);
+        // pdfTeX prints every origin as a decimal with `\pdfdecimaldigits`
+        // (three by default) and emits the shift from the previously printed
+        // one, so the rounded absolute positions are what the page's content
+        // sees -- not a rounding of each difference.
+        let origin_x = pdf_decimal(f64::from(x) / micro_gs::SP_PER_BP);
+        let origin_y = pdf_decimal(f64::from(self.pdf_page_height - y) / micro_gs::SP_PER_BP);
+        let (old_x, old_y) = self.pdf_origin_emitted;
+        self.pdf_origin_emitted = (origin_x, origin_y);
+        let dx = origin_x - old_x;
+        let dy = origin_y - old_y;
         if dx.abs() >= 1e-9 || dy.abs() >= 1e-9 {
             self.pdf_gs_feed(
-                &format!("1 0 0 1 {dx:.6} {dy:.6} pdf_concat"),
+                &format!("1 0 0 1 {dx:.3} {dy:.3} pdf_concat"),
                 x,
                 y,
             );
