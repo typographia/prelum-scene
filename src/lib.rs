@@ -14,7 +14,13 @@
 //! `prelum_box::print_scaled` in the writer.
 
 use prelum_box::{GlueSetting, LeaderKind, Leaders, Node, Scaled, VList};
-pub use prelum_input::SourceSpan;
+pub use prelum_input::{Digest, SourceSpan};
+
+mod codec;
+mod patch;
+
+pub use codec::DecodeError;
+pub use patch::{OpId, OpPatch, PageContent, PageMemo, PagePatch, Patch, PatchError, SceneHeader};
 
 /// The identity of a font inside one scene: an index into [`Scene::fonts`].
 ///
@@ -155,7 +161,7 @@ pub enum Shading {
         /// circles above are in *shading* space when this is set, and the
         /// frame is what puts them on the page; SVG says the same thing
         /// with `gradientTransform`.
-        affine: Option<[f64; 6]>,
+        affine: Option<Box<[f64; 6]>>,
         /// The colour at each fraction of the way along.
         stops: Vec<(f64, Colour)>,
     },
@@ -197,7 +203,7 @@ pub struct MaskShape {
     /// How far a mitre may run past the join, in line widths.
     pub miter: f64,
     /// A gradient it is filled with, when the mask is a fade.
-    pub shading: Option<Shading>,
+    pub shading: Option<Box<Shading>>,
 }
 
 /// One painted path of a tile.
@@ -264,13 +270,13 @@ pub enum Op {
         /// box is then the rule in its own space and the matrix places it,
         /// which is what keeps a turned rule a `<rect>` -- the gate counts
         /// those against the DVI's `setrule`.
-        turn: Option<[f64; 6]>,
+        turn: Option<Box<[f64; 6]>>,
         /// How much of the page the fill hides, 1 when opaque.
         opacity: f64,
         /// Where it came from.
         span: SourceSpan,
     },
-    /// A bitmap: a `psfile=` the engine could read.
+    /// A bitmap: a `psfile=`/`epsfile=` the engine could read.
     Image {
         /// The image's top-left corner on the page.
         origin: Point,
@@ -313,9 +319,9 @@ pub enum Op {
         opacity: f64,
         /// A gradient it is filled with, when the program set one instead
         /// of a flat colour.
-        shading: Option<Shading>,
+        shading: Option<Box<Shading>>,
         /// A tiling pattern it is filled with instead.
-        tiling: Option<Tiling>,
+        tiling: Option<Box<Tiling>>,
         /// The blend mode its paint mixes with, from `.setblendmode`.
         blend: Option<String>,
         /// The transparency mask it is painted through, if one is current.
@@ -345,7 +351,7 @@ pub enum Op {
         /// one: dvips draws text with `moveto` and `show` inside the
         /// current transformation, so a rotated picture rotates its text.
         /// `x` and `y` are in the picture's own space then, not the page's.
-        matrix: Option<[f64; 6]>,
+        matrix: Option<Box<[f64; 6]>>,
         /// The colour the run is drawn in: dvips's text takes the one the
         /// last `setgray` or `color` special left, so a red node is red
         /// through the same machinery a red path is.
@@ -444,6 +450,41 @@ impl Op {
             | Op::PageBreak { span, .. } => *span,
         }
     }
+
+    /// The gradient a path is filled with, if any.
+    #[must_use]
+    pub fn shading(&self) -> Option<&Shading> {
+        match self {
+            Op::Path { shading, .. } => shading.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The tiling pattern a path is filled with, if any.
+    #[must_use]
+    pub fn tiling(&self) -> Option<&Tiling> {
+        match self {
+            Op::Path { tiling, .. } => tiling.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The matrix a turned text run is drawn under, if any.
+    #[must_use]
+    pub fn text_matrix(&self) -> Option<&[f64; 6]> {
+        match self {
+            Op::Text { matrix, .. } => matrix.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+impl MaskShape {
+    /// The gradient this mask shape is filled with, if any.
+    #[must_use]
+    pub fn shading(&self) -> Option<&Shading> {
+        self.shading.as_deref()
+    }
 }
 
 /// The paper the page box sits on.
@@ -506,6 +547,10 @@ pub struct Scene {
     /// The driver's PostScript prologue, in the order it was given: the
     /// definitions a picture's program is written against.
     prologue: Vec<String>,
+    /// The prologue joined for the PostScript parser, reused while no new
+    /// page hoists a preamble special.
+    joined_prologue: String,
+    joined_prologue_dirty: bool,
     fonts: Vec<Font>,
     /// How each scene font's codes are read, in the same order as `fonts`.
     code_spaces: Vec<CodeSpace>,
@@ -525,6 +570,18 @@ pub struct Scene {
     direction_problems: prelum_box::direction::LrProblems,
 }
 
+impl PartialEq for Scene {
+    /// Structural equality over the render-affecting content: the prologue,
+    /// font table, code spaces and ops (including page breaks).  Runtime
+    /// interpreter state, caches and diagnostic counters are ignored.
+    fn eq(&self, other: &Self) -> bool {
+        self.prologue == other.prologue
+            && self.fonts == other.fonts
+            && self.code_spaces == other.code_spaces
+            && self.ops == other.ops
+    }
+}
+
 impl Scene {
     /// Walk a page box and build its scene.
     ///
@@ -538,7 +595,7 @@ impl Scene {
         scene
     }
 
-    /// Where a `psfile=` may be looked for.
+    /// Where a `psfile=`/`epsfile=` may be looked for.
     pub fn add_input_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
         self.gs.add_input_dir(dir);
     }
@@ -566,6 +623,7 @@ impl Scene {
     /// them silently draws nothing.
     pub fn prologue(&mut self, text: &str) {
         self.prologue.push(text.to_string());
+        self.joined_prologue_dirty = true;
     }
 
     /// Walk one more page onto the end of the scene.
@@ -627,7 +685,10 @@ impl Scene {
         {
             let mut hoisted = Vec::new();
             prologues(&page.list, &mut hoisted);
-            self.prologue.extend(hoisted);
+            if !hoisted.is_empty() {
+                self.prologue.extend(hoisted);
+                self.joined_prologue_dirty = true;
+            }
         }
         let paper = Paper {
             width: if paper.width > 0 {
@@ -643,7 +704,12 @@ impl Scene {
             ..paper
         };
         {
+            if self.joined_prologue_dirty {
+                self.joined_prologue = self.prologue.join("\n");
+                self.joined_prologue_dirty = false;
+            }
             let prologue = std::mem::take(&mut self.prologue);
+            let joined = std::mem::take(&mut self.joined_prologue);
             let mut gs = std::mem::take(&mut self.gs);
             gs.new_page(micro_gs::Point { x: paper.x, y: paper.y });
             gs.set_paper(paper.width, paper.height);
@@ -672,7 +738,6 @@ impl Scene {
             // page's own `ps:` specials define `pgf@refx` and friends in a
             // dictionary that is not on the stack when a fading is placed.
             {
-                let joined = prologue.join("\n");
                 let Walk { gs, scene, masks, form_ops, .. } = &mut walk;
                 let page = Point { x: gs.page().x, y: gs.page().y };
                 let mut sink = PathSink {
@@ -704,6 +769,7 @@ impl Scene {
             let Walk { gs, problems, .. } = walk;
             self.gs = gs;
             self.prologue = prologue;
+            self.joined_prologue = joined;
             self.direction_problems.add(problems);
         }
         self.ops.push(Op::PageBreak {
@@ -967,20 +1033,8 @@ struct PathSink<'a> {
     page: Point,
 }
 
-impl micro_gs::Sink for PathSink<'_> {
-    fn clip(&mut self, path: micro_gs::Path, even_odd: bool) {
-        self.ops.push(Op::Clip {
-            start: Point {
-                x: path.start.x,
-                y: path.start.y,
-            },
-            segments: path.segments.iter().map(segment).collect(),
-            even_odd,
-            span: SourceSpan::SYNTHETIC,
-        });
-    }
-
-    fn mask(&mut self, paths: Vec<micro_gs::Path>, matrix: [f64; 6]) -> Option<u64> {
+impl PathSink<'_> {
+    fn record_mask(&mut self, paths: &[micro_gs::Path], matrix: [f64; 6]) -> Option<u64> {
         *self.masks += 1;
         let id = *self.masks;
         // The box's drawing is in page coordinates, like the shapes, and the
@@ -1000,48 +1054,7 @@ impl micro_gs::Sink for PathSink<'_> {
         Some(id)
     }
 
-    fn unclip(&mut self) {
-        self.ops.push(Op::Unclip {
-            span: SourceSpan::SYNTHETIC,
-        });
-    }
-
-    fn group(&mut self, opacity: f64, matrix: [f64; 6]) {
-        self.ops.push(Op::Group {
-            opacity,
-            matrix,
-            span: SourceSpan::SYNTHETIC,
-        });
-    }
-
-    fn end_group(&mut self) {
-        self.ops.push(Op::EndGroup {
-            span: SourceSpan::SYNTHETIC,
-        });
-    }
-
-    fn image(&mut self, image: micro_gs::Image) {
-        self.ops.push(Op::Image {
-            origin: Point {
-                x: image.origin.x,
-                y: image.origin.y,
-            },
-            u: Point {
-                x: image.u.x,
-                y: image.u.y,
-            },
-            v: Point {
-                x: image.v.x,
-                y: image.v.y,
-            },
-            data: image.data,
-            mime: image.mime,
-            interpolate: image.interpolate,
-            span: SourceSpan::SYNTHETIC,
-        });
-    }
-
-    fn path(&mut self, path: micro_gs::Path) {
+    fn record_path(&mut self, path: &micro_gs::Path) {
         // A fade covers the shape it fades: pgf builds the mask's matrix from
         // that shape's box, and the driver's mask is the 100x100 box around
         // it.  The engine records the box where the fading was *defined* and
@@ -1096,14 +1109,85 @@ impl micro_gs::Sink for PathSink<'_> {
             join: path.join,
             cap: path.cap,
             miter: path.miter,
-            shading: path.shading.as_ref().map(shading_of),
-            tiling: path.tiling.as_ref().map(tiling_of),
+            shading: path.shading.as_ref().map(shading_of).map(Box::new),
+            tiling: path.tiling.as_ref().map(tiling_of).map(Box::new),
             blend: path.blend.clone(),
             mask: path.mask,
 
             opacity: path.opacity,
             span: SourceSpan::SYNTHETIC,
         });
+    }
+}
+
+impl micro_gs::Sink for PathSink<'_> {
+    fn clip(&mut self, path: micro_gs::Path, even_odd: bool) {
+        self.ops.push(Op::Clip {
+            start: Point {
+                x: path.start.x,
+                y: path.start.y,
+            },
+            segments: path.segments.iter().map(segment).collect(),
+            even_odd,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn mask(&mut self, paths: Vec<micro_gs::Path>, matrix: [f64; 6]) -> Option<u64> {
+        self.record_mask(&paths, matrix)
+    }
+
+    fn mask_ref(&mut self, paths: &[micro_gs::Path], matrix: [f64; 6]) -> Option<u64> {
+        self.record_mask(paths, matrix)
+    }
+
+    fn unclip(&mut self) {
+        self.ops.push(Op::Unclip {
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn group(&mut self, opacity: f64, matrix: [f64; 6]) {
+        self.ops.push(Op::Group {
+            opacity,
+            matrix,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn end_group(&mut self) {
+        self.ops.push(Op::EndGroup {
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn image(&mut self, image: micro_gs::Image) {
+        self.ops.push(Op::Image {
+            origin: Point {
+                x: image.origin.x,
+                y: image.origin.y,
+            },
+            u: Point {
+                x: image.u.x,
+                y: image.u.y,
+            },
+            v: Point {
+                x: image.v.x,
+                y: image.v.y,
+            },
+            data: image.data,
+            mime: image.mime,
+            interpolate: image.interpolate,
+            span: SourceSpan::SYNTHETIC,
+        });
+    }
+
+    fn path(&mut self, path: micro_gs::Path) {
+        self.record_path(&path);
+    }
+
+    fn path_ref(&mut self, path: &micro_gs::Path) {
+        self.record_path(path);
     }
 }
 
@@ -1756,13 +1840,17 @@ impl PdfForm {
     }
 }
 
-/// Whether a special is dvips's own `PSfile=` inclusion.
+/// Whether a special is dvips's own `PSfile=`/`EPSfile=` inclusion.
 ///
-/// dvips spells it with a capital P at the start of the special, and the
-/// value follows as `PSfile="name.eps"` with the box and size beside it.
+/// dvips spells it with a capital P or E at the start of the special, and the
+/// value follows as `PSfile="name.eps"` (or `epsfile=...`) with the box and
+/// size beside it.  Both spellings are recognized case-insensitively.
 fn file_special(text: &[u8]) -> bool {
-    let head: Vec<u8> = text.iter().take(7).map(u8::to_ascii_lowercase).collect();
-    head == b"psfile="
+    text.get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"psfile="))
+        || text
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"epsfile="))
 }
 /// Split dvips's `llx=72` parameters off a `ps:` special's program.
 ///
@@ -1771,7 +1859,12 @@ fn file_special(text: &[u8]) -> bool {
 /// are taken (`hsize=10cm` is dvips's unit syntax and is left alone), and a
 /// `psfile=` the engine cannot read stays in the program, where it is
 /// recorded as a name nothing answered.
-fn special_parameters<'a>(text: &'a str) -> (Vec<(&'a str, f64)>, Vec<(&'a str, &'a str)>, String) {
+type SpecialParameter<'a> = (&'a str, f64);
+type SpecialFile<'a> = (&'a str, &'a str);
+
+fn special_parameters(
+    text: &str,
+) -> (Vec<SpecialParameter<'_>>, Vec<SpecialFile<'_>>, String) {
     const NAMES: [&str; 14] = [
         "llx", "lly", "urx", "ury", "hsize", "vsize", "hoffset", "voffset", "hscale", "vscale",
         "angle", "clip", "rwi", "rhi",
@@ -1839,7 +1932,7 @@ fn in_form(op: Op, dx: i32, dy: i32) -> Op {
                 width,
                 glyphs,
                 text,
-                matrix: matrix.map(moved),
+                matrix: matrix.map(|m| Box::new(moved(*m))),
                 colour,
                 opacity,
                 span,
@@ -1865,7 +1958,7 @@ fn in_form(op: Op, dx: i32, dy: i32) -> Op {
                 width,
                 height,
                 colour,
-                turn: turn.map(moved),
+                turn: turn.map(|m| Box::new(moved(*m))),
                 opacity,
                 span,
             }
@@ -1958,7 +2051,7 @@ fn mask_shape(path: &micro_gs::Path) -> MaskShape {
         width: path.width,
         join: path.join,
         miter: path.miter,
-        shading: path.shading.as_ref().map(shading_of),
+        shading: path.shading.as_ref().map(shading_of).map(Box::new),
     }
 }
 
@@ -2027,7 +2120,7 @@ fn shading_of(shading: &micro_gs::Shading) -> Shading {
             from_radius: *from_radius as Scaled,
             to: Point { x: to.x, y: to.y },
             to_radius: *to_radius as Scaled,
-            affine: *affine,
+            affine: affine.as_ref().map(|m| Box::new(*m)),
             stops: stops(at),
         },
     }
@@ -2281,7 +2374,7 @@ impl Walk<'_> {
             width: prelum_box::clamp(run.width),
             glyphs: run.glyphs,
             text: run.text,
-            matrix: run.matrix,
+            matrix: run.matrix.map(Box::new),
             colour: run.colour,
             opacity: run.opacity,
             span: SourceSpan::SYNTHETIC,
@@ -2416,14 +2509,14 @@ impl Walk<'_> {
                 f64::from(local.y) / micro_gs::SP_PER_BP,
             );
             placed = (0, 0, width, height);
-            turn = Some([
+            turn = Some(Box::new([
                 m[0],
                 m[1],
                 m[2],
                 m[3],
                 m[4] + m[0] * lx + m[2] * ly,
                 m[5] + m[1] * lx + m[3] * ly,
-            ]);
+            ]));
         }
         self.emit(Op::Rect {
             x: placed.0,
@@ -2731,14 +2824,16 @@ impl Walk<'_> {
     /// above the cursor.
     fn pdf_place(&mut self, argument: &str, x: Scaled, y: Scaled) {
         let name = argument.trim().trim_start_matches('@');
-        let Some((height, boxed, alpha, ops)) = self
+        let Some(index) = self
             .pdf_forms
             .iter()
-            .rev()
-            .find(|form| form.name == name.as_bytes())
-            .map(|form| (form.height, form.boxed, form.alpha, form.ops.clone()))
+            .rposition(|form| form.name == name.as_bytes())
         else {
             return;
+        };
+        let (height, boxed, alpha) = {
+            let form = &self.pdf_forms[index];
+            (form.height, form.boxed, form.alpha)
         };
         // A boxed form is placed at the cursor, through whatever content
         // transform is in force; page content the interpreter drew where it
@@ -2758,9 +2853,18 @@ impl Walk<'_> {
             matrix,
             span: SourceSpan::SYNTHETIC,
         });
-        for op in ops {
-            self.pdf_emit(op);
-        }
+        // Clone the stored form's ops straight into the destination instead
+        // of materialising a temporary `Vec<Op>` copy first.
+        let form = &self.pdf_forms[index];
+        let target = match &mut self.pdf_form {
+            Some(form) => {
+                form.boxed = true;
+                &mut form.ops
+            }
+            None => &mut self.scene.ops,
+        };
+        target.reserve(form.ops.len());
+        target.extend(form.ops.iter().cloned());
         self.pdf_emit(Op::EndGroup {
             span: SourceSpan::SYNTHETIC,
         });
@@ -2935,7 +3039,7 @@ impl Walk<'_> {
                     cap: 0,
                     miter: 10.0,
                     opacity: 1.0,
-                    shading: Some(shading),
+                    shading: Some(Box::new(shading)),
                     tiling: None,
                     blend: None,
                     mask: None,
@@ -3013,9 +3117,9 @@ impl Walk<'_> {
             self.pdf_special(rest, x, y);
             return;
         }
-        // dvips handles `PSfile=` itself rather than handing it to the
-        // prologue: a bare special that puts a bitmap down at the cursor,
-        // with no `@beginspecial` around it.
+        // dvips handles `PSfile=`/`EPSfile=` itself rather than handing it
+        // to the prologue: a bare special that puts a bitmap down at the
+        // cursor, with no `@beginspecial` around it.
         if file_special(&s.text) {
             let Ok(text) = std::str::from_utf8(&s.text) else {
                 return;

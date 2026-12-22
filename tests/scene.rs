@@ -10,6 +10,13 @@ use prelum_scene::{Font, Op, Scene};
 /// One point, in scaled points.
 const PT: i32 = 65_536;
 
+/// Scaled points per big point, the unit of an `Op` matrix.
+const SP_PER_BP: f64 = 65_536.0 * 7227.0 / 7200.0;
+
+fn bp(sp: i32) -> f64 {
+    f64::from(sp) / SP_PER_BP
+}
+
 fn glyph(font: u16, ch: u32, width: i32) -> Node {
     Node::Glyph(Glyph::new(font, ch, Dimensions::new(width, 0, 0)))
 }
@@ -344,6 +351,108 @@ fn rule_success_a_ps_special_draws_a_path() {
 }
 
 #[test]
+fn rule_success_a_rotatebox_places_its_rule_about_the_cursor() {
+    // graphicx's rotatebox uses a raw `ps:` special (no `@beginspecial`)
+    // that turns page space about the DVI cursor, with the rule shipped
+    // between it and its closing `grestore`.  A 4pt by 2pt rule at (30pt,
+    // 8pt) on a 10pt baseline turns into x=28..30pt, y=6..10pt.
+    let body = page(vec![hbox(vec![
+        glyph_with_height(0, u32::from(b'a'), 0, 10 * PT),
+        Node::Kern(30 * PT),
+        Node::special(
+            b"ps: gsave currentpoint currentpoint translate 90 neg rotate \
+              neg exch neg exch translate"
+                .to_vec(),
+        ),
+        Node::rule(4 * PT, 2 * PT, 0),
+        Node::special(b"ps: currentpoint grestore moveto".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let (width, height, turn) = scene
+        .ops()
+        .iter()
+        .find_map(|op| match op {
+            Op::Rect {
+                width,
+                height,
+                turn: Some(turn),
+                ..
+            } => Some((*width, *height, &**turn)),
+            _ => None,
+        })
+        .expect("a turned rule");
+    assert_eq!((width, height), (4 * PT, 2 * PT));
+    let corner = |x: f64, y: f64| {
+        (
+            turn[0] * x + turn[2] * y + turn[4],
+            turn[1] * x + turn[3] * y + turn[5],
+        )
+    };
+    let corners = [
+        corner(0.0, 0.0),
+        corner(bp(width), 0.0),
+        corner(0.0, bp(height)),
+        corner(bp(width), bp(height)),
+    ];
+    let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_x - bp(28 * PT)).abs() < 1e-3, "min x {min_x}");
+    assert!((max_x - bp(30 * PT)).abs() < 1e-3, "max x {max_x}");
+    assert!((min_y - bp(6 * PT)).abs() < 1e-3, "min y {min_y}");
+    assert!((max_y - bp(10 * PT)).abs() < 1e-3, "max y {max_y}");
+}
+
+#[test]
+fn rule_success_a_rotatebox_turns_its_text_about_the_cursor() {
+    // The same raw `ps:` rotation turns TeX's glyphs: the glyph's DVI point
+    // is in page coordinates and its matrix must fix the cursor rather than
+    // shifting it by the picture-anchor flip.
+    let body = page(vec![hbox(vec![
+        glyph_with_height(0, u32::from(b'a'), 0, 10 * PT),
+        Node::Kern(30 * PT),
+        Node::special(
+            b"ps: gsave currentpoint currentpoint translate 90 neg rotate \
+              neg exch neg exch translate"
+                .to_vec(),
+        ),
+        glyph(0, u32::from(b'x'), 5 * PT),
+        Node::special(b"ps: currentpoint grestore moveto".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let (x, y, matrix) = scene
+        .ops()
+        .iter()
+        .find_map(|op| match op {
+            Op::Text {
+                x,
+                y,
+                matrix: Some(matrix),
+                ..
+            } => Some((*x, *y, &**matrix)),
+            _ => None,
+        })
+        .expect("a turned glyph");
+    assert_eq!((x, y), (30 * PT, 10 * PT));
+    let (local_x, local_y) = (bp(x), bp(y));
+    let mapped = (
+        matrix[0] * local_x + matrix[2] * local_y + matrix[4],
+        matrix[1] * local_x + matrix[3] * local_y + matrix[5],
+    );
+    assert!((mapped.0 - bp(30 * PT)).abs() < 1e-3, "{mapped:?}");
+    assert!((mapped.1 - bp(10 * PT)).abs() < 1e-3, "{mapped:?}");
+    assert!(matrix[0].abs() < 1e-6 && (matrix[1] + 1.0).abs() < 1e-6);
+    assert!((matrix[2] - 1.0).abs() < 1e-6 && matrix[3].abs() < 1e-6);
+}
+
+#[test]
 fn rule_success_a_pdf_special_draws_a_path() {
     // Under `xetex` pgf draws through dvipdfmx specials: a `pdf:bcontent`,
     // one `pdf:code` per PDF operator, a `pdf:econtent`.  PDF's path and
@@ -539,7 +648,7 @@ fn rule_success_a_pdf_shading_fills_its_form() {
     assert_eq!((start.x, start.y), (0, 0));
     assert!(matches!(segments[0], prelum_scene::Segment::Line(p) if p.x == 50 * PT && p.y == 0));
     assert!(matches!(segments[2], prelum_scene::Segment::Line(p) if p.x == 0 && p.y == 20 * PT));
-    let Some(prelum_scene::Shading::Linear { from, to, stops }) = shading else {
+    let Some(prelum_scene::Shading::Linear { from, to, stops }) = shading.as_deref() else {
         panic!("the box is not shaded: {shading:?}");
     };
     // The coords [0 0 50 0] against a 20 pt box: the axis runs along the
@@ -704,4 +813,89 @@ fn rule_success_a_letterspaced_font_shifts_the_glyph_half_its_extra_width() {
         }
         other => panic!("expected text, got {other:?}"),
     }
+}
+
+#[test]
+fn rule_success_a_replayed_ps_form_emits_independent_paths() {
+    // A transparency group form is defined once and placed twice.  The
+    // interpreter shares the stored form paths across placements; each
+    // placement still becomes its own scene op with its own segments.
+    let body = page(vec![hbox(vec![
+        Node::special(b"ps: mark /_objdef {pgfxform@1} /BP pdfmark".to_vec()),
+        Node::special(b"ps: 0 0 moveto 10 0 lineto 10 10 lineto stroke".to_vec()),
+        Node::special(b"ps: mark /EP pdfmark".to_vec()),
+        Node::special(b"ps: mark {pgfxform@1} /SP pdfmark".to_vec()),
+        Node::special(b"ps: mark {pgfxform@1} /SP pdfmark".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let paths: Vec<&Op> = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Path { .. }))
+        .collect();
+    assert_eq!(paths.len(), 2, "{:?}", scene.ops());
+    let (Op::Path { segments: first, .. }, Op::Path { segments: second, .. }) =
+        (paths[0], paths[1])
+    else {
+        unreachable!()
+    };
+    assert_eq!(first, second);
+    assert_ne!(
+        first.as_ptr(),
+        second.as_ptr(),
+        "each placement owns its own segment buffer"
+    );
+    let groups = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Group { .. }))
+        .count();
+    let ends = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::EndGroup { .. }))
+        .count();
+    assert_eq!((groups, ends), (2, 2));
+}
+
+#[test]
+fn rule_success_a_replayed_pdf_form_emits_independent_ops() {
+    // A `pdf:` form can likewise be placed more than once; placing it copies
+    // the stored ops directly into the scene without sharing storage.
+    let body = page(vec![hbox(vec![
+        Node::special(b"pdf:bxobj @f width 10pt height 5pt".to_vec()),
+        Node::special(b"pdf:code 0 0 m 10 0 l 10 5 l h f".to_vec()),
+        Node::special(b"pdf:exobj".to_vec()),
+        Node::special(b"pdf:uxobj @f".to_vec()),
+        Node::special(b"pdf:uxobj @f".to_vec()),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let paths: Vec<&Op> = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Path { .. }))
+        .collect();
+    assert_eq!(paths.len(), 2, "{:?}", scene.ops());
+    let (Op::Path { segments: first, .. }, Op::Path { segments: second, .. }) =
+        (paths[0], paths[1])
+    else {
+        unreachable!()
+    };
+    assert_eq!(first, second);
+    assert_ne!(
+        first.as_ptr(),
+        second.as_ptr(),
+        "each placement owns its own segment buffer"
+    );
+    let groups = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::Group { .. }))
+        .count();
+    let ends = scene
+        .ops()
+        .iter()
+        .filter(|op| matches!(op, Op::EndGroup { .. }))
+        .count();
+    assert_eq!((groups, ends), (2, 2));
 }
