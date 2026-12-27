@@ -2725,7 +2725,7 @@ impl Walk<'_> {
         }
         let leftover = space.saturating_sub(count.saturating_mul(step));
         let (first, spacing) = match l.kind {
-            LeaderKind::Normal => (0, step),
+            LeaderKind::Normal | LeaderKind::Global => (0, step),
             LeaderKind::Centered => (leftover / 2, step),
             LeaderKind::Expanded => {
                 if count == 1 {
@@ -2864,6 +2864,9 @@ impl Walk<'_> {
         x: Scaled,
         baseline: Scaled,
     ) {
+        if rule.empty {
+            return;
+        }
         let dims = prelum_box::resolve_rule(rule.dims, inside);
         if dims.width <= 0 || dims.height.saturating_add(dims.depth) <= 0 {
             return;
@@ -2884,6 +2887,9 @@ impl Walk<'_> {
         x: Scaled,
         top: Scaled,
     ) {
+        if rule.empty {
+            return;
+        }
         let dims = prelum_box::resolve_rule(rule.dims, inside);
         if dims.width <= 0 || dims.height.saturating_add(dims.depth) <= 0 {
             return;
