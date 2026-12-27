@@ -795,6 +795,8 @@ impl Scene {
                 pdf_origin_emitted: (0.0, 0.0),
                 pdf_colors: Vec::new(),
                 pdf_active: false,
+                ship_x: paper.x,
+                ship_y: paper.y,
                 problems: prelum_box::direction::LrProblems::default(),
             };
             // dvips concatenates the page's `\special{!...}` preamble into
@@ -2332,6 +2334,9 @@ struct Walk<'a> {
     pdf_colors: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     /// Whether a PDF backend operation has set the drawing state.
     pdf_active: bool,
+    /// The origin of the top-level box being shipped out, for `\gleaders`.
+    ship_x: Scaled,
+    ship_y: Scaled,
     /// Unmatched direction directives met on the page.
     problems: prelum_box::direction::LrProblems,
 }
@@ -2719,13 +2724,31 @@ impl Walk<'_> {
         // centred pattern is placed from `leftover/2` of *that*, which is a
         // few scaled points away from centring the room itself.
         let space = room.saturating_add(10);
+        if l.kind == LeaderKind::Global {
+            let (start, anchor) = if horizontal {
+                (x, self.ship_x)
+            } else {
+                (y, self.ship_y)
+            };
+            let offset = start.saturating_sub(anchor);
+            let mut at = anchor.saturating_add(step.saturating_mul(offset / step));
+            if at < start {
+                at = at.saturating_add(step);
+            }
+            let edge = start.saturating_add(space);
+            while at.saturating_add(step) <= edge {
+                self.leader_copy(&l.leader, x, y, at.saturating_sub(start), horizontal);
+                at = at.saturating_add(step);
+            }
+            return;
+        }
         let count = (space / step).max(0);
         if count == 0 {
             return;
         }
         let leftover = space.saturating_sub(count.saturating_mul(step));
         let (first, spacing) = match l.kind {
-            LeaderKind::Normal | LeaderKind::Global => (0, step),
+            LeaderKind::Normal => (0, step),
             LeaderKind::Centered => (leftover / 2, step),
             LeaderKind::Expanded => {
                 if count == 1 {
@@ -2734,6 +2757,7 @@ impl Walk<'_> {
                     (0, step.saturating_add(leftover / (count - 1)))
                 }
             }
+            LeaderKind::Global => unreachable!("handled above"),
         };
         for i in 0..count {
             let at = first.saturating_add(spacing.saturating_mul(i));
@@ -3676,7 +3700,20 @@ impl Walk<'_> {
         let mut x = x;
         // The glue of a list is rounded as a running total (tex.web:12439).
         let mut running = prelum_box::Running::default();
+        let mut form_box = false;
         for node in list {
+            if matches!(node, Node::Tag(prelum_box::BOX_RESOURCE_TAG)) {
+                form_box = true;
+                continue;
+            }
+            let box_node = matches!(node, Node::HList(_) | Node::VList(_));
+            let form_start = if form_box && box_node {
+                self.flush();
+                Some(self.ops_len())
+            } else {
+                None
+            };
+            form_box = false;
             match node {
                 Node::Glyph(g) => {
                     let font = self.font_id(g.font);
@@ -3769,6 +3806,36 @@ impl Walk<'_> {
                     x = x.saturating_add(width);
                 }
             }
+            if let Some(start) = form_start {
+                self.flush();
+                self.wrap_form(start);
+            }
+        }
+    }
+
+    fn wrap_form(&mut self, start: usize) {
+        let group = Op::Group {
+            opacity: 1.0,
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            span: SourceSpan::SYNTHETIC,
+        };
+        let end = Op::EndGroup {
+            span: SourceSpan::SYNTHETIC,
+        };
+        let target = match &mut self.pdf_form {
+            Some(form) => &mut form.ops,
+            None => &mut self.scene.ops,
+        };
+        if start <= target.len() {
+            target.insert(start, group);
+            target.push(end);
+        }
+    }
+
+    fn ops_len(&self) -> usize {
+        match &self.pdf_form {
+            Some(form) => form.ops.len(),
+            None => self.scene.ops.len(),
         }
     }
 
@@ -3783,7 +3850,20 @@ impl Walk<'_> {
     ) {
         let mut y = top;
         let mut running = prelum_box::Running::default();
+        let mut form_box = false;
         for node in list {
+            if matches!(node, Node::Tag(prelum_box::BOX_RESOURCE_TAG)) {
+                form_box = true;
+                continue;
+            }
+            let box_node = matches!(node, Node::HList(_) | Node::VList(_));
+            let form_start = if form_box && box_node {
+                self.flush();
+                Some(self.ops_len())
+            } else {
+                None
+            };
+            form_box = false;
             match node {
                 Node::HList(b) => {
                     self.flush();
@@ -3846,6 +3926,10 @@ impl Walk<'_> {
                     self.vlist(&d.replace, inside, x, y, setting);
                     y = y.saturating_add(height);
                 }
+            }
+            if let Some(start) = form_start {
+                self.flush();
+                self.wrap_form(start);
             }
         }
     }

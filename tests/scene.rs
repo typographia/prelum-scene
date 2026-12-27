@@ -899,3 +899,23 @@ fn rule_success_a_replayed_pdf_form_emits_independent_ops() {
         .count();
     assert_eq!((groups, ends), (2, 2));
 }
+
+#[test]
+fn a_box_resource_is_emitted_as_a_form_group() {
+    let body = page(vec![hbox(vec![
+        Node::Tag(prelum_box::BOX_RESOURCE_TAG),
+        hbox(vec![glyph(0, u32::from(b'A'), 10 * PT)]),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let kinds: Vec<&str> = scene
+        .ops()
+        .iter()
+        .map(|op| match op {
+            Op::Group { .. } => "group",
+            Op::EndGroup { .. } => "end",
+            Op::Text { .. } => "text",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(&kinds[..3], ["group", "text", "end"]);
+}
