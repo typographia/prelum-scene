@@ -2438,12 +2438,12 @@ impl Walk<'_> {
     }
 
     fn pdf_whatsit(&mut self, what: PdfWhat<'_>, x: Scaled, y: Scaled) {
-        if matches!(what, PdfWhat::Dest(_)) {
+        if matches!(what, PdfWhat::Dest(_) | PdfWhat::Extension(_)) {
             return;
         }
         self.pdf_active = true;
         match what {
-            PdfWhat::Dest(_) => {}
+            PdfWhat::Dest(_) | PdfWhat::Extension(_) => {}
             PdfWhat::Save => {
                 self.pdf_set_origin(x, y);
                 self.pdf_saved.push(self.pdf_ctm);
