@@ -2438,12 +2438,21 @@ impl Walk<'_> {
     }
 
     fn pdf_whatsit(&mut self, what: PdfWhat<'_>, x: Scaled, y: Scaled) {
-        if matches!(what, PdfWhat::Dest(_) | PdfWhat::Extension(_)) {
+        if matches!(
+            what,
+            PdfWhat::Dest(_)
+                | PdfWhat::Extension(_)
+                | PdfWhat::RefObj(_)
+                | PdfWhat::Thread { .. }
+        ) {
             return;
         }
         self.pdf_active = true;
         match what {
-            PdfWhat::Dest(_) | PdfWhat::Extension(_) => {}
+            PdfWhat::Dest(_)
+            | PdfWhat::Extension(_)
+            | PdfWhat::RefObj(_)
+            | PdfWhat::Thread { .. } => {}
             PdfWhat::Save => {
                 self.pdf_set_origin(x, y);
                 self.pdf_saved.push(self.pdf_ctm);
@@ -3706,7 +3715,10 @@ impl Walk<'_> {
         let mut running = prelum_box::Running::default();
         let mut form_box = false;
         for node in list {
-            if matches!(node, Node::Tag(prelum_box::BOX_RESOURCE_TAG)) {
+            if matches!(
+                node,
+                Node::Tag(prelum_box::BOX_RESOURCE_TAG | prelum_box::PDF_REFXFORM_TAG)
+            ) {
                 form_box = true;
                 continue;
             }
@@ -3856,7 +3868,10 @@ impl Walk<'_> {
         let mut running = prelum_box::Running::default();
         let mut form_box = false;
         for node in list {
-            if matches!(node, Node::Tag(prelum_box::BOX_RESOURCE_TAG)) {
+            if matches!(
+                node,
+                Node::Tag(prelum_box::BOX_RESOURCE_TAG | prelum_box::PDF_REFXFORM_TAG)
+            ) {
                 form_box = true;
                 continue;
             }

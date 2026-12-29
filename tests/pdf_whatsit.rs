@@ -181,3 +181,24 @@ fn pdf_literal_origins_round_the_absolute_position_to_three_decimals() {
     assert_eq!(starts[0], sp_of(276.065));
     assert_eq!(starts[1], sp_of(297.401));
 }
+
+#[test]
+fn pdf_refxform_renders_the_form_box_and_threads_are_ignored() {
+    let form = hbox(vec![glyph(0, u32::from(b'a'), 10)]);
+    let body = page(vec![hbox(vec![
+        Node::Tag(prelum_box::PDF_REFXFORM_TAG),
+        form,
+        special(pdf_whatsit::thread(false, false, b"3")),
+        special(pdf_whatsit::ref_obj(b"(hello)")),
+    ])]);
+    let scene = Scene::from_page(&body, &fonts());
+    let texts: Vec<i32> = scene
+        .ops()
+        .iter()
+        .filter_map(|op| match op {
+            Op::Text { x, .. } => Some(*x),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec![0], "the form's glyph is drawn once");
+}
